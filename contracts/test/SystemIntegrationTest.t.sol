@@ -9,6 +9,7 @@ import "../src/ProverReputation.sol";
 import "../src/mocks/MockRiscZeroVerifier.sol";
 import "../src/tee/TEEMLVerifier.sol";
 import {DeployTEEMLVerifierHelper} from "./helpers/DeployTEEMLVerifier.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
 /// @dev Minimal ERC20 for ProverRegistry staking in tests
 contract StakeToken {
@@ -76,8 +77,11 @@ contract GasGuzzlingCallback is IExecutionCallback {
 }
 
 /// @title SystemIntegrationTest
-/// @notice Tests the full system stack: ProgramRegistry + ProverRegistry + ExecutionEngine + TEEMLVerifier
-/// @dev Verifies cross-contract wiring and end-to-end flows that unit tests don't cover
+/// @notice Deploys ProgramRegistry, ProverRegistry, ProverReputation, ExecutionEngine and TEEMLVerifier side by side
+/// @dev Only ExecutionEngine -> ProgramRegistry and ExecutionEngine -> ProverReputation are wired. The engine uses
+///      MockRiscZeroVerifier, which accepts any non-empty seal. ProverRegistry and TEEMLVerifier are tested on
+///      their own; TEEMLVerifier gets a placeholder address with no code as its remainder verifier, and no test
+///      resolves a dispute with a proof.
 contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
     // Re-declare events for expectEmit
     event ExecutionRequested(
@@ -175,7 +179,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         // Step 4: Prover submits proof
         bytes memory seal = hex"deadbeef";
         bytes memory journal = hex"cafebabe";
-        vm.deal(address(engine), 1 ether); // Fund for payout
 
         vm.prank(prover);
         engine.submitProof(requestId, seal, journal);
@@ -194,6 +197,13 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         programRegistry.registerProgram(imageId, "test", "url", bytes32(0));
 
+        // recordSuccess reverts (and the engine swallows it) unless the prover is registered
+        // and the engine is an authorized reporter
+        vm.prank(prover);
+        reputation.register();
+        reputation.authorizeReporter(address(engine));
+        assertEq(reputation.getReputation(prover).completedJobs, 0);
+
         // Request + claim + submit
         vm.prank(requester);
         uint256 requestId = engine.requestExecution{value: 0.1 ether}(imageId, inputDigest, "url", address(0), 3600);
@@ -201,7 +211,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         engine.claimExecution(requestId);
 
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -209,6 +218,11 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         (uint256 completed, uint256 earnings) = engine.getProverStats(prover);
         assertEq(completed, 1);
         assertGt(earnings, 0);
+
+        // Reputation recorded the job with the prover's payout as earnings
+        ProverReputation.Reputation memory rep = reputation.getReputation(prover);
+        assertEq(rep.completedJobs, 1);
+        assertEq(rep.totalEarnings, earnings);
     }
 
     // ========================================================================
@@ -291,7 +305,7 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         // Owner authorizes engine as slasher
         proverRegistry.setSlasher(address(engine), true);
 
-        // Record success (simulating ExecutionEngine calling back)
+        // Record success as the authorized slasher address (ExecutionEngine itself never calls ProverRegistry)
         vm.prank(address(engine));
         proverRegistry.recordSuccess(prover, 1 ether);
 
@@ -342,7 +356,7 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
     }
 
     // ========================================================================
-    // 5. Cross-contract: TEE + Execution Engine parallel flows
+    // 5. TEE and ExecutionEngine flows run side by side (not connected)
     // ========================================================================
 
     function test_parallelTEEAndExecutionFlows() public {
@@ -367,7 +381,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         // Complete ExecutionEngine flow
         vm.prank(prover);
         engine.claimExecution(requestId);
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -444,7 +457,7 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
     }
 
     // ========================================================================
-    // 8. Pause propagation across contracts
+    // 8. Pausing each contract blocks its own operations (each is paused separately)
     // ========================================================================
 
     function test_pauseBlocksOperationsAcrossContracts() public {
@@ -466,10 +479,11 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         // Pause TEEMLVerifier
         teeVerifier.pause();
 
-        // TEE submissions blocked
+        // TEE submissions blocked (valid attestation, so only the pause can reject it)
+        bytes memory attestation = _signTeeAttestation(modelHash, inputHash, "result");
         vm.prank(prover);
-        vm.expectRevert();
-        teeVerifier.submitResult{value: 0.1 ether}(modelHash, inputHash, "result", "attestation");
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        teeVerifier.submitResult{value: 0.1 ether}(modelHash, inputHash, "result", attestation);
 
         // Pause ProgramRegistry
         programRegistry.pause();
@@ -513,7 +527,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         engine.claimExecution(requestId);
 
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -735,7 +748,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         engine.claimExecution(requestId);
 
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -761,7 +773,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         engine.claimExecution(requestId);
 
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -797,7 +808,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         engine.claimExecution(requestId);
 
         // Prover 2 successfully submits
-        vm.deal(address(engine), 1 ether);
         vm.prank(prover2);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 
@@ -903,7 +913,6 @@ contract SystemIntegrationTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(prover);
         engine.claimExecution(requestId);
 
-        vm.deal(address(engine), 2 ether); // ensure enough funds
         vm.prank(prover);
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
 

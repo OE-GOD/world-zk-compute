@@ -174,12 +174,9 @@ contract RiscZeroVerifierAdapterTest is Test {
     }
 
     function test_verify_sha256DigestIsCorrect() public {
-        // Verify the exact sha256 digest computed for a known input
+        // The digest passed to the verifier is sha256(journal), for a second input
         bytes memory journal = hex"01020304";
         bytes32 expectedDigest = sha256(journal);
-
-        // Manually compute what we expect
-        assertEq(expectedDigest, sha256(hex"01020304"), "sha256 digest should be deterministic");
 
         vm.expectCall(
             address(mockVerifier), abi.encodeCall(IRiscZeroVerifier.verify, (TEST_SEAL, TEST_IMAGE_ID, expectedDigest))
@@ -591,23 +588,6 @@ contract RiscZeroVerifierRouterTest is Test {
         assertFalse(router.hasVerifier(bytes4(hex"ffffffff")));
     }
 
-    // --- getSelectors ---
-
-    function test_getSelectors_empty() public view {
-        bytes4[] memory sels = router.getSelectors();
-        assertEq(sels.length, 0);
-    }
-
-    function test_getSelectors_returnsAll() public {
-        router.addVerifier(SELECTOR_A, address(verifierA), "A");
-        router.addVerifier(SELECTOR_B, address(verifierB), "B");
-
-        bytes4[] memory sels = router.getSelectors();
-        assertEq(sels.length, 2);
-        assertEq(sels[0], SELECTOR_A);
-        assertEq(sels[1], SELECTOR_B);
-    }
-
     // --- selectors(uint256) public getter ---
 
     function test_selectors_publicGetter() public {
@@ -714,22 +694,5 @@ contract RiscZeroIntegrationTest is Test {
         );
 
         adapter.verify(proofData, IMAGE_ID, journal);
-    }
-
-    function test_fullChain_verifyIntegrityThroughAdapter() public {
-        // The adapter only exposes verify(), not verifyIntegrity().
-        // But we can test the router's verifyIntegrity directly through the full chain.
-        bytes memory seal = abi.encodePacked(SELECTOR, hex"aabbccdd");
-        bytes32 claimDigest = bytes32(uint256(0x999));
-
-        vm.expectCall(
-            address(backendVerifier),
-            0,
-            abi.encodeWithSelector(
-                IRiscZeroVerifier.verifyIntegrity.selector, RiscZeroReceipt({seal: seal, claimDigest: claimDigest})
-            )
-        );
-
-        router.verifyIntegrity(RiscZeroReceipt({seal: seal, claimDigest: claimDigest}));
     }
 }

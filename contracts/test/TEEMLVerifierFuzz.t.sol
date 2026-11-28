@@ -7,14 +7,31 @@ import {UUPSUpgradeable} from "../src/Upgradeable.sol";
 import {DeployTEEMLVerifierHelper} from "./helpers/DeployTEEMLVerifier.sol";
 
 /// @dev Mock RemainderVerifier that returns a configurable result for verifyDAGProof
+///      and records hashes of the arguments it received.
 contract FuzzMockRemainderVerifier {
     bool public nextResult;
+
+    uint256 public callCount;
+    bytes32 public lastProofHash;
+    bytes32 public lastCircuitHash;
+    bytes32 public lastPublicInputsHash;
+    bytes32 public lastGensDataHash;
 
     function setResult(bool _result) external {
         nextResult = _result;
     }
 
-    function verifyDAGProof(bytes calldata, bytes32, bytes calldata, bytes calldata) external view returns (bool) {
+    function verifyDAGProof(
+        bytes calldata proof,
+        bytes32 circuitHash,
+        bytes calldata publicInputs,
+        bytes calldata gensData
+    ) external returns (bool) {
+        callCount++;
+        lastProofHash = keccak256(proof);
+        lastCircuitHash = circuitHash;
+        lastPublicInputsHash = keccak256(publicInputs);
+        lastGensDataHash = keccak256(gensData);
         return nextResult;
     }
 }
@@ -152,8 +169,14 @@ contract TEEMLVerifierFuzzTest is Test, DeployTEEMLVerifierHelper {
 
     /// @notice Fuzz resolveDispute with random proof data.
     ///         Submit and challenge first, then resolve with arbitrary proof bytes.
-    ///         MockVerifier returns false, so challenger should win the full pot.
-    function testFuzz_resolveDispute_randomProof(bytes calldata proof) public {
+    ///         The mock must receive exactly the fuzzed arguments. It returns false,
+    ///         so the challenger should win the full pot.
+    function testFuzz_resolveDispute_randomProof(
+        bytes calldata proof,
+        bytes32 circuitHash,
+        bytes calldata publicInputs,
+        bytes calldata gensData
+    ) public {
         bytes32 resultId = _submitDefault();
 
         address challenger = address(0xC0FFEE);
@@ -165,7 +188,14 @@ contract TEEMLVerifierFuzzTest is Test, DeployTEEMLVerifierHelper {
         mockVerifier.setResult(false);
 
         uint256 challengerBalBefore = challenger.balance;
-        verifier.resolveDispute(resultId, proof, bytes32(0), hex"", hex"");
+        verifier.resolveDispute(resultId, proof, circuitHash, publicInputs, gensData);
+
+        // The verifier forwarded each argument unchanged
+        assertEq(mockVerifier.callCount(), 1, "mock verifier should be called once");
+        assertEq(mockVerifier.lastProofHash(), keccak256(proof), "proof should be forwarded");
+        assertEq(mockVerifier.lastCircuitHash(), circuitHash, "circuitHash should be forwarded");
+        assertEq(mockVerifier.lastPublicInputsHash(), keccak256(publicInputs), "publicInputs should be forwarded");
+        assertEq(mockVerifier.lastGensDataHash(), keccak256(gensData), "gensData should be forwarded");
 
         // Dispute should resolve gracefully -- challenger wins
         assertTrue(verifier.disputeResolved(resultId), "dispute should be resolved");

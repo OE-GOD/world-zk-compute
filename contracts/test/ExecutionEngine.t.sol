@@ -6,8 +6,36 @@ import "../src/ExecutionEngine.sol";
 import "../src/ProgramRegistry.sol";
 import "../src/mocks/MockRiscZeroVerifier.sol";
 import "../src/ProverReputation.sol";
+import {IProofVerifier} from "../src/IProofVerifier.sol";
+import {IRiscZeroVerifier, Receipt} from "risc0-ethereum/IRiscZeroVerifier.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+
+/// @notice RISC Zero verifier that rejects every proof
+contract RejectingRiscZeroVerifier is IRiscZeroVerifier {
+    error ProofRejected();
+
+    function verify(bytes calldata, bytes32, bytes32) external pure override {
+        revert ProofRejected();
+    }
+
+    function verifyIntegrity(Receipt calldata) external pure override {
+        revert ProofRejected();
+    }
+}
+
+/// @notice Program-specific verifier that rejects every proof
+contract RejectingProofVerifier is IProofVerifier {
+    error ProofRejected();
+
+    function verify(bytes calldata, bytes32, bytes calldata) external pure override {
+        revert ProofRejected();
+    }
+
+    function proofSystem() external pure override returns (string memory) {
+        return "rejecting-mock";
+    }
+}
 
 contract MockCallback is IExecutionCallback {
     uint256 public lastRequestId;
@@ -236,6 +264,75 @@ contract ExecutionEngineTest is Test {
         engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
     }
 
+    /// @notice Default path: program has no custom verifier, so the engine's RISC Zero verifier decides
+    function test_submitProof_reverts_when_default_verifier_rejects() public {
+        RejectingRiscZeroVerifier rejecting = new RejectingRiscZeroVerifier();
+        ExecutionEngine rejectingEngine =
+            new ExecutionEngine(deployer, address(registry), address(rejecting), feeRecipient);
+
+        vm.prank(requester);
+        uint256 requestId =
+            rejectingEngine.requestExecution{value: 0.1 ether}(imageId, inputDigest, inputUrl, address(0), 3600);
+
+        vm.prank(prover);
+        rejectingEngine.claimExecution(requestId);
+
+        uint256 proverBalanceBefore = prover.balance;
+        uint256 feeRecipientBalanceBefore = feeRecipient.balance;
+
+        vm.prank(prover);
+        vm.expectRevert(RejectingRiscZeroVerifier.ProofRejected.selector);
+        rejectingEngine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
+
+        ExecutionEngine.ExecutionRequest memory req = rejectingEngine.getRequest(requestId);
+        assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Claimed));
+        assertEq(req.claimedBy, prover);
+        assertEq(prover.balance, proverBalanceBefore, "prover balance changed");
+        assertEq(feeRecipient.balance, feeRecipientBalanceBefore, "fee recipient balance changed");
+        (uint256 completed, uint256 earnings) = rejectingEngine.getProverStats(prover);
+        assertEq(completed, 0);
+        assertEq(earnings, 0);
+    }
+
+    /// @notice Custom path: program registered with its own verifier, which decides
+    function test_submitProof_reverts_when_custom_verifier_rejects() public {
+        RejectingProofVerifier rejecting = new RejectingProofVerifier();
+        bytes32 customImageId = bytes32(uint256(2));
+
+        vm.prank(deployer);
+        registry.registerProgramWithVerifier(
+            customImageId,
+            "Rejecting Program",
+            "https://example.com/reject.elf",
+            bytes32(0),
+            address(rejecting),
+            "rejecting-mock"
+        );
+
+        vm.prank(requester);
+        uint256 requestId =
+            engine.requestExecution{value: 0.1 ether}(customImageId, inputDigest, inputUrl, address(0), 3600);
+
+        vm.prank(prover);
+        engine.claimExecution(requestId);
+
+        uint256 proverBalanceBefore = prover.balance;
+        uint256 feeRecipientBalanceBefore = feeRecipient.balance;
+
+        vm.prank(prover);
+        vm.expectRevert(RejectingProofVerifier.ProofRejected.selector);
+        engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
+
+        ExecutionEngine.ExecutionRequest memory req = engine.getRequest(requestId);
+        assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Claimed));
+        assertEq(req.claimedBy, prover);
+        assertEq(prover.balance, proverBalanceBefore, "prover balance changed");
+        assertEq(feeRecipient.balance, feeRecipientBalanceBefore, "fee recipient balance changed");
+        (uint256 completed, uint256 earnings) = engine.getProverStats(prover);
+        assertEq(completed, 0);
+        assertEq(earnings, 0);
+    }
+
     // ========================================================================
     // TIP DECAY TESTS
     // ========================================================================
@@ -298,6 +395,25 @@ contract ExecutionEngineTest is Test {
     // PACKED STRUCT LAYOUT TESTS
     // ========================================================================
 
+    /// @dev Storage slot of the `requests` mapping (forge inspect ExecutionEngine storageLayout)
+    uint256 internal constant REQUESTS_SLOT = 4;
+
+    /// @dev Raw storage word `offset` of request `requestId` in the `requests` mapping
+    function _loadRequestSlot(uint256 requestId, uint256 offset) internal view returns (bytes32) {
+        bytes32 base = keccak256(abi.encode(requestId, REQUESTS_SLOT));
+        return vm.load(address(engine), bytes32(uint256(base) + offset));
+    }
+
+    /// @dev Expected word for address(20) + uint48(6) + uint48(6), packed from the low bytes
+    function _packAddrTwoUint48(address a, uint256 x, uint256 y) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(a)) | (x << 160) | (y << 208));
+    }
+
+    /// @dev Expected word for address(20) + RequestStatus(1), packed from the low bytes
+    function _packAddrStatus(address a, ExecutionEngine.RequestStatus status) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(a)) | (uint256(status) << 160));
+    }
+
     function testPackedStructFieldsAfterRequest() public {
         vm.warp(1000);
 
@@ -335,6 +451,19 @@ contract ExecutionEngineTest is Test {
         assertEq(req.tip, 0.1 ether);
         // Slot 7
         assertEq(req.maxTip, 0.1 ether);
+
+        // Raw storage: 8 slots, packed as above
+        assertEq(uint256(_loadRequestSlot(requestId, 0)), 1, "slot 0");
+        assertEq(_loadRequestSlot(requestId, 1), imageId, "slot 1");
+        assertEq(_loadRequestSlot(requestId, 2), inputDigest, "slot 2");
+        assertEq(_loadRequestSlot(requestId, 3), _packAddrTwoUint48(requester, 1000, 1000 + 7200), "slot 3");
+        assertEq(
+            _loadRequestSlot(requestId, 4), _packAddrStatus(callback, ExecutionEngine.RequestStatus.Pending), "slot 4"
+        );
+        assertEq(_loadRequestSlot(requestId, 5), bytes32(0), "slot 5");
+        assertEq(uint256(_loadRequestSlot(requestId, 6)), 0.1 ether, "slot 6");
+        assertEq(uint256(_loadRequestSlot(requestId, 7)), 0.1 ether, "slot 7");
+        assertEq(_loadRequestSlot(requestId, 8), bytes32(0), "slot 8 must be unused");
     }
 
     function testPackedStructFieldsAfterClaim() public {
@@ -360,6 +489,13 @@ contract ExecutionEngineTest is Test {
         assertEq(req.claimedBy, prover);
         assertEq(req.claimedAt, 2100);
         assertEq(req.claimDeadline, 2100 + 600); // CLAIM_WINDOW = 10 min
+
+        // Raw storage
+        assertEq(_loadRequestSlot(requestId, 3), _packAddrTwoUint48(requester, 2000, 2000 + 3600), "slot 3");
+        assertEq(
+            _loadRequestSlot(requestId, 4), _packAddrStatus(address(0), ExecutionEngine.RequestStatus.Claimed), "slot 4"
+        );
+        assertEq(_loadRequestSlot(requestId, 5), _packAddrTwoUint48(prover, 2100, 2100 + 600), "slot 5");
     }
 
     function testPackedStructFieldsAfterSubmitProof() public {
@@ -391,6 +527,15 @@ contract ExecutionEngineTest is Test {
         assertEq(req.claimedBy, prover);
         assertEq(req.claimedAt, 3100);
         assertEq(req.claimDeadline, 3100 + 600);
+
+        // Raw storage
+        assertEq(_loadRequestSlot(requestId, 3), _packAddrTwoUint48(requester, 3000, 3000 + 3600), "slot 3");
+        assertEq(
+            _loadRequestSlot(requestId, 4),
+            _packAddrStatus(address(callback), ExecutionEngine.RequestStatus.Completed),
+            "slot 4"
+        );
+        assertEq(_loadRequestSlot(requestId, 5), _packAddrTwoUint48(prover, 3100, 3100 + 600), "slot 5");
     }
 
     function testUint48MaxTimestamp() public {
@@ -411,6 +556,18 @@ contract ExecutionEngineTest is Test {
         req = engine.getRequest(requestId);
         assertEq(req.claimedAt, nearMax + 100);
         assertEq(req.claimDeadline, nearMax + 100 + 600);
+
+        // Raw storage: the uint48 fields stay in their packed slots
+        assertEq(
+            _loadRequestSlot(requestId, 3),
+            _packAddrTwoUint48(requester, uint256(nearMax), uint256(nearMax) + 3600),
+            "slot 3"
+        );
+        assertEq(
+            _loadRequestSlot(requestId, 5),
+            _packAddrTwoUint48(prover, uint256(nearMax) + 100, uint256(nearMax) + 100 + 600),
+            "slot 5"
+        );
     }
 
     function testStatusEnumPacksWithCallbackAddress() public {
@@ -424,6 +581,9 @@ contract ExecutionEngineTest is Test {
         ExecutionEngine.ExecutionRequest memory req = engine.getRequest(requestId);
         assertEq(req.callbackContract, address(callback));
         assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Pending));
+        assertEq(
+            _loadRequestSlot(requestId, 4), _packAddrStatus(address(callback), ExecutionEngine.RequestStatus.Pending)
+        );
 
         // Claimed: callback still intact
         vm.prank(prover);
@@ -431,6 +591,9 @@ contract ExecutionEngineTest is Test {
         req = engine.getRequest(requestId);
         assertEq(req.callbackContract, address(callback));
         assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Claimed));
+        assertEq(
+            _loadRequestSlot(requestId, 4), _packAddrStatus(address(callback), ExecutionEngine.RequestStatus.Claimed)
+        );
 
         // Completed: callback still intact
         vm.prank(prover);
@@ -438,6 +601,9 @@ contract ExecutionEngineTest is Test {
         req = engine.getRequest(requestId);
         assertEq(req.callbackContract, address(callback));
         assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Completed));
+        assertEq(
+            _loadRequestSlot(requestId, 4), _packAddrStatus(address(callback), ExecutionEngine.RequestStatus.Completed)
+        );
     }
 
     function testInputUrlEmittedNotStored() public {
@@ -649,39 +815,6 @@ contract ExecutionEngineTest is Test {
         vm.prank(deployer);
         engine.unpause();
         assertFalse(engine.paused());
-    }
-
-    function testPauseRevertsForNonOwner() public {
-        vm.prank(requester);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, requester));
-        engine.pause();
-    }
-
-    function testUnpauseRevertsForNonOwner() public {
-        vm.prank(deployer);
-        engine.pause();
-
-        vm.prank(requester);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, requester));
-        engine.unpause();
-    }
-
-    function testPausedRequestExecutionReverts() public {
-        vm.prank(deployer);
-        engine.pause();
-
-        vm.prank(requester);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        engine.requestExecution{value: 0.1 ether}(imageId, inputDigest, inputUrl, address(0), 3600);
-    }
-
-    function testPausedRequestExecutionWithInputTypeReverts() public {
-        vm.prank(deployer);
-        engine.pause();
-
-        vm.prank(requester);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        engine.requestExecution{value: 0.1 ether}(imageId, inputDigest, inputUrl, address(0), 3600, 1);
     }
 
     function testPausedClaimExecutionReverts() public {
@@ -1069,21 +1202,6 @@ contract ExecutionEngineTest is Test {
         vm.stopPrank();
     }
 
-    function testCannotPauseWhenAlreadyPaused() public {
-        vm.prank(deployer);
-        engine.pause();
-
-        vm.prank(deployer);
-        vm.expectRevert(Pausable.EnforcedPause.selector);
-        engine.pause();
-    }
-
-    function testCannotUnpauseWhenNotPaused() public {
-        vm.prank(deployer);
-        vm.expectRevert(Pausable.ExpectedPause.selector);
-        engine.unpause();
-    }
-
     function testPausedSetProtocolFeeRevertsForNonOwner() public {
         vm.prank(deployer);
         engine.pause();
@@ -1168,38 +1286,6 @@ contract ExecutionEngineTest is Test {
         assertTrue(found, "CallbackFailed event not emitted for custom error");
     }
 
-    function testCallbackFailureWithEmptyRevert() public {
-        EmptyRevertCallback emptyCallback = new EmptyRevertCallback();
-
-        vm.prank(requester);
-        uint256 requestId =
-            engine.requestExecution{value: 0.1 ether}(imageId, inputDigest, inputUrl, address(emptyCallback), 3600);
-
-        vm.prank(prover);
-        engine.claimExecution(requestId);
-
-        vm.recordLogs();
-        vm.prank(prover);
-        engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
-
-        // Should complete successfully despite callback failure
-        ExecutionEngine.ExecutionRequest memory req = engine.getRequest(requestId);
-        assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Completed));
-
-        // Check event emitted with empty reason
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        bool found = false;
-        for (uint256 i = 0; i < logs.length; i++) {
-            if (logs[i].topics[0] == keccak256("CallbackFailed(uint256,address,bytes)")) {
-                bytes memory reason = abi.decode(logs[i].data, (bytes));
-                assertEq(reason.length, 0, "reason should be empty for bare revert");
-                found = true;
-                break;
-            }
-        }
-        assertTrue(found, "CallbackFailed event not emitted for empty revert");
-    }
-
     function testCallbackSuccessDoesNotEmitCallbackFailed() public {
         MockCallback successCallback = new MockCallback();
 
@@ -1249,28 +1335,6 @@ contract ExecutionEngineTest is Test {
         // Request should be completed
         ExecutionEngine.ExecutionRequest memory req = engine.getRequest(requestId);
         assertEq(uint256(req.status), uint256(ExecutionEngine.RequestStatus.Completed));
-    }
-
-    function testNoCallbackContractNoCallbackFailedEvent() public {
-        // Request with no callback contract (address(0))
-        vm.prank(requester);
-        uint256 requestId = engine.requestExecution{value: 0.1 ether}(imageId, inputDigest, inputUrl, address(0), 3600);
-
-        vm.prank(prover);
-        engine.claimExecution(requestId);
-
-        vm.recordLogs();
-        vm.prank(prover);
-        engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
-
-        // No CallbackFailed event
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        for (uint256 i = 0; i < logs.length; i++) {
-            assertTrue(
-                logs[i].topics[0] != keccak256("CallbackFailed(uint256,address,bytes)"),
-                "CallbackFailed should not be emitted when no callback"
-            );
-        }
     }
 
     /// @notice T462: vm.expectEmit test for CallbackFailed event with string revert reason

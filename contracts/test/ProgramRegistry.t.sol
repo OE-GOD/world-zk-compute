@@ -412,9 +412,11 @@ contract ProgramRegistryTest is Test {
 
         bytes32[] memory ownerProgs = registry.getOwnerPrograms(owner);
         assertEq(ownerProgs.length, 1);
+        assertEq(ownerProgs[0], imageId);
 
         bytes32[] memory allProgs = registry.getAllPrograms(0, 10);
         assertEq(allProgs.length, 1);
+        assertEq(allProgs[0], imageId);
     }
 
     function testAdminFunctionsWorkWhenPaused() public {
@@ -548,6 +550,8 @@ contract ProgramRegistryTest is Test {
 
         bytes32[] memory progs = registry.getOwnerPrograms(owner);
         assertEq(progs.length, 2);
+        assertEq(progs[0], bytes32(uint256(1)));
+        assertEq(progs[1], bytes32(uint256(2)));
     }
 
     function testGetAllPrograms() public {
@@ -559,13 +563,19 @@ contract ProgramRegistryTest is Test {
 
         bytes32[] memory progs = registry.getAllPrograms(0, 10);
         assertEq(progs.length, 3);
+        assertEq(progs[0], bytes32(uint256(1)));
+        assertEq(progs[1], bytes32(uint256(2)));
+        assertEq(progs[2], bytes32(uint256(3)));
 
-        // Test pagination
+        // Pages return the ids in registration order
         bytes32[] memory page1 = registry.getAllPrograms(0, 2);
         assertEq(page1.length, 2);
+        assertEq(page1[0], bytes32(uint256(1)));
+        assertEq(page1[1], bytes32(uint256(2)));
 
         bytes32[] memory page2 = registry.getAllPrograms(2, 2);
         assertEq(page2.length, 1);
+        assertEq(page2[0], bytes32(uint256(3)));
     }
 
     function testGetProgramNotFound() public {

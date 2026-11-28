@@ -396,6 +396,9 @@ contract TEEMLVerifierTest is Test, DeployTEEMLVerifierHelper {
     // ─── Attestation ─────────────────────────────────────────────────────────
 
     function test_attestation_ecrecover() public view {
+        // The test's domain separator must match the contract's
+        assertEq(_domainSeparator(), verifier.DOMAIN_SEPARATOR(), "helper domain separator must match the verifier");
+
         bytes32 resultHash = keccak256(resultData);
         bytes32 structHash = keccak256(abi.encode(verifier.RESULT_TYPEHASH(), modelHash, inputHash, resultHash));
         bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash));
@@ -944,14 +947,15 @@ contract TEEMLVerifierTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(challenger);
         verifier.challenge{value: DEFAULT_CHALLENGE_BOND}(resultId);
 
+        uint256 originalDeadline = verifier.getResult(resultId).disputeDeadline;
+
         // Extend the deadline
         verifier.extendDisputeWindow(resultId);
 
-        ITEEMLVerifier.MLResult memory r = verifier.getResult(resultId);
-        uint256 extendedDeadline = r.disputeDeadline;
+        uint256 extendedDeadline = verifier.getResult(resultId).disputeDeadline;
 
-        // Try timeout at original deadline (should fail since extended)
-        vm.warp(extendedDeadline - 1);
+        // Timeout just past the original deadline fails because the window was extended
+        vm.warp(originalDeadline + 1);
         vm.expectRevert(ITEEMLVerifier.DeadlineNotReached.selector);
         verifier.resolveDisputeByTimeout(resultId);
 

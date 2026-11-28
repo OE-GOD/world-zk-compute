@@ -45,6 +45,17 @@ contract ProverRegistryFuzzTest is Test {
         vm.stopPrank();
     }
 
+    /// @dev Deploy a registry with the given slash rate and register one prover on it.
+    function _deployWithProver(uint256 slashBps, address prover, uint256 stake) internal returns (ProverRegistry) {
+        ProverRegistry fuzzRegistry = new ProverRegistry(address(token), MIN_STAKE, slashBps);
+        token.mint(prover, stake);
+        vm.startPrank(prover);
+        token.approve(address(fuzzRegistry), stake);
+        fuzzRegistry.register(stake, "http://test.endpoint");
+        vm.stopPrank();
+        return fuzzRegistry;
+    }
+
     // ========================================================================
     // Fuzz Test 1: Register and deregister with random addresses and stakes
     // ========================================================================
@@ -135,27 +146,20 @@ contract ProverRegistryFuzzTest is Test {
     // Fuzz Test 3: Slash does not underflow
     // ========================================================================
 
-    /// @notice Fuzz slashing with random slash basis points.
-    ///         Ensures stake never underflows, totalStaked stays consistent,
-    ///         and prover is deactivated if stake falls below minimum.
-    function testFuzz_slashDoesNotUnderflow(uint256 slashBps) public {
-        slashBps = bound(slashBps, 1, 5000); // 0.01% to 50% -- valid range
-
-        // Deploy registry with the fuzzed slash basis points
-        ProverRegistry fuzzRegistry = new ProverRegistry(address(token), MIN_STAKE, slashBps);
+    /// @notice Fuzz slashing with random slash basis points and stake.
+    ///         The constructor does not cap slashBasisPoints, so rates above 10000
+    ///         reach the clamp in slash(). Checks that stake never grows, a rate
+    ///         at or above 10000 takes the whole stake, totalStaked stays
+    ///         consistent, and the prover is deactivated below minimum stake.
+    function testFuzz_slashDoesNotUnderflow(uint256 slashBps, uint256 stake) public {
+        slashBps = bound(slashBps, 1, 20000);
+        stake = bound(stake, MIN_STAKE, 1_000_000 ether);
 
         address prover = address(0xBEEF);
-        uint256 stake = MIN_STAKE;
-        token.mint(prover, stake);
-        vm.startPrank(prover);
-        token.approve(address(fuzzRegistry), stake);
-        fuzzRegistry.register(stake, "http://test.endpoint");
-        vm.stopPrank();
-
-        // Authorize deployer as slasher
-        fuzzRegistry.setSlasher(deployer, true);
+        ProverRegistry fuzzRegistry = _deployWithProver(slashBps, prover, stake);
 
         uint256 expectedSlash = (stake * slashBps) / 10000;
+        if (expectedSlash > stake) expectedSlash = stake;
         uint256 expectedRemaining = stake - expectedSlash;
 
         uint256 totalStakedBefore = fuzzRegistry.totalStaked();
@@ -165,48 +169,62 @@ contract ProverRegistryFuzzTest is Test {
         fuzzRegistry.slash(prover, "fuzz test slash");
 
         ProverRegistry.Prover memory p = fuzzRegistry.getProver(prover);
+        assertLe(p.stake, stake, "stake should never grow on slash");
         assertEq(p.stake, expectedRemaining, "stake after slash should match expected");
         assertEq(
             fuzzRegistry.totalStaked(), totalStakedBefore - expectedSlash, "totalStaked should decrease by slash amount"
         );
+        assertEq(fuzzRegistry.totalStaked(), p.stake, "totalStaked should equal the only prover's stake");
         assertEq(
             token.balanceOf(deployer), deployerBalBefore + expectedSlash, "slashed funds should go to owner/treasury"
         );
 
-        // If remaining stake < minStake, prover should be deactivated
-        if (expectedRemaining < MIN_STAKE) {
-            assertFalse(fuzzRegistry.isActive(prover), "prover should be deactivated when stake < minStake");
+        if (slashBps >= 10000) {
+            assertEq(p.stake, 0, "slash at or above 10000 bps should take the whole stake");
+            assertFalse(fuzzRegistry.isActive(prover), "prover should be deactivated after losing the whole stake");
         }
+
+        assertEq(fuzzRegistry.isActive(prover), expectedRemaining >= MIN_STAKE, "active iff stake >= minStake");
     }
 
     // ========================================================================
     // Fuzz Test 4: Multiple slashes never underflow
     // ========================================================================
 
-    /// @notice Slash a prover multiple times and verify stake never goes negative.
-    function testFuzz_multipleSlashesNeverUnderflow(uint8 slashCount) public {
+    /// @notice Slash a prover several times with a random rate (up to 20000 bps) and stake.
+    ///         Each slash must take min(stake * bps / 10000, stake); the prover is
+    ///         deactivated once stake falls below minimum, and a rate at or above
+    ///         10000 leaves zero stake.
+    function testFuzz_multipleSlashesNeverUnderflow(uint256 slashBps, uint256 stake, uint8 slashCount) public {
+        slashBps = bound(slashBps, 500, 20000);
+        stake = bound(stake, MIN_STAKE, 1000 ether);
         slashCount = uint8(bound(slashCount, 1, 20));
 
         address prover = address(0xBEEF);
-        uint256 stake = 1000 ether;
-        _registerProver(prover, stake);
+        ProverRegistry fuzzRegistry = _deployWithProver(slashBps, prover, stake);
 
-        registry.setSlasher(deployer, true);
-
+        uint256 expectedStake = stake;
         for (uint256 i = 0; i < slashCount; i++) {
-            ProverRegistry.Prover memory p = registry.getProver(prover);
-            if (p.stake == 0) break;
+            uint256 expectedSlash = (expectedStake * slashBps) / 10000;
+            if (expectedSlash > expectedStake) expectedSlash = expectedStake;
+            expectedStake -= expectedSlash;
 
-            registry.slash(prover, "multi-slash test");
+            fuzzRegistry.slash(prover, "multi-slash test");
 
-            p = registry.getProver(prover);
-            // Stake must never underflow (would revert with arithmetic error if it did)
-            assertLe(p.stake, stake, "stake should never exceed original amount");
+            ProverRegistry.Prover memory p = fuzzRegistry.getProver(prover);
+            assertEq(p.stake, expectedStake, "stake after each slash should match expected");
+            assertEq(fuzzRegistry.isActive(prover), expectedStake >= MIN_STAKE, "active iff stake >= minStake");
         }
 
         // totalStaked must match remaining individual stake
-        ProverRegistry.Prover memory finalP = registry.getProver(prover);
-        assertEq(registry.totalStaked(), finalP.stake, "totalStaked should match prover's remaining stake");
+        ProverRegistry.Prover memory finalP = fuzzRegistry.getProver(prover);
+        assertEq(finalP.stake, expectedStake, "final stake should match expected");
+        assertEq(fuzzRegistry.totalStaked(), finalP.stake, "totalStaked should match prover's remaining stake");
+
+        if (slashBps >= 10000) {
+            assertEq(finalP.stake, 0, "slash at or above 10000 bps should leave zero stake");
+            assertFalse(fuzzRegistry.isActive(prover), "prover should be deactivated with zero stake");
+        }
     }
 
     // ========================================================================
@@ -366,39 +384,7 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 4: Slash with random penalty basis points
-    // ========================================================================
-
-    /// @notice Slash a prover with random penaltyBps. Auto-bans if score reaches 0.
-    function testFuzz_slashWithRandomPenalty(uint256 penaltyBps) public {
-        penaltyBps = bound(penaltyBps, 1, 10000);
-
-        address prover = address(0x4444);
-        _registerProver(prover);
-
-        ProverReputation.Reputation memory before = rep.getReputation(prover);
-        uint256 scoreBefore = before.score;
-
-        rep.slash(prover, "fuzz slash", penaltyBps);
-
-        ProverReputation.Reputation memory after_ = rep.getReputation(prover);
-
-        // Verify score decreased correctly
-        uint256 expectedPenalty = (scoreBefore * penaltyBps) / 10000;
-        uint256 expectedScore = scoreBefore > expectedPenalty ? scoreBefore - expectedPenalty : 0;
-        // forge-lint: disable-next-line(unsafe-typecast)
-        assertEq(after_.score, uint32(expectedScore), "score should decrease by correct penalty amount");
-
-        // If score reached 0, prover should be auto-banned
-        if (expectedScore == 0) {
-            assertTrue(after_.isBanned, "prover should be auto-banned when score reaches 0");
-        }
-
-        assertTrue(after_.isSlashed, "prover should be marked as slashed");
-    }
-
-    // ========================================================================
-    // Fuzz Test 5: Job counters are always consistent
+    // Fuzz Test 4: Job counters are always consistent
     // ========================================================================
 
     /// @notice Mix successes, failures, and abandons randomly. Verify totalJobs = completed + failed + abandoned.
@@ -416,11 +402,9 @@ contract ProverReputationFuzzTest is Test {
         }
 
         for (uint256 i = 0; i < failures; i++) {
-            vm.prank(reporter);
-            // Score may hit 0 and prover gets auto-banned on slash, but recordFailure does not auto-ban
-            // Check if prover is banned before calling
             ProverReputation.Reputation memory r = rep.getReputation(prover);
             if (r.isBanned) break;
+            vm.prank(reporter);
             rep.recordFailure(prover, "fuzz");
         }
 
@@ -440,7 +424,7 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 6: Unauthorized caller always reverts
+    // Fuzz Test 5: Unauthorized caller always reverts
     // ========================================================================
 
     /// @notice Any non-authorized caller should always be rejected for reputation updates.
@@ -467,7 +451,7 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 7: Tier transitions are monotonic with score
+    // Fuzz Test 6: Tier transitions are monotonic with score
     // ========================================================================
 
     /// @notice Verify tier assignments match score thresholds after random operations.
@@ -515,7 +499,7 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 8: Double registration always reverts
+    // Fuzz Test 7: Double registration always reverts
     // ========================================================================
 
     function testFuzz_doubleRegistrationReverts(address prover) public {
@@ -530,10 +514,11 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 9: Slash penalty math is precise
+    // Fuzz Test 8: Slash penalty math is precise
     // ========================================================================
 
-    /// @notice Verify penalty = (score * bps) / 10000, score never negative.
+    /// @notice Verify penalty = (score * bps) / 10000, score never negative,
+    ///         isSlashed is set, and the prover is auto-banned when score reaches 0.
     function testFuzz_slashPenaltyMath(uint256 penaltyBps, uint8 preSuccesses) public {
         penaltyBps = bound(penaltyBps, 1, 10000);
         preSuccesses = uint8(bound(preSuccesses, 0, 200));
@@ -558,10 +543,17 @@ contract ProverReputationFuzzTest is Test {
 
         assertEq(after_.score, uint32(expectedScore), "score after slash must match formula");
         assertLe(after_.score, uint32(scoreBefore), "score must not increase after slash");
+
+        // If score reached 0, prover should be auto-banned
+        if (expectedScore == 0) {
+            assertTrue(after_.isBanned, "prover should be auto-banned when score reaches 0");
+        }
+
+        assertTrue(after_.isSlashed, "prover should be marked as slashed");
     }
 
     // ========================================================================
-    // Fuzz Test 10: Consecutive slashes respect cooldown
+    // Fuzz Test 9: Consecutive slashes respect cooldown
     // ========================================================================
 
     /// @notice Two slashes within cooldown period should revert.
@@ -586,7 +578,7 @@ contract ProverReputationFuzzTest is Test {
     }
 
     // ========================================================================
-    // Fuzz Test 11: Success rate calculation is consistent
+    // Fuzz Test 10: Success rate calculation is consistent
     // ========================================================================
 
     /// @notice successRate = (completed * 10000) / totalJobs when totalJobs > 0.

@@ -202,37 +202,46 @@ contract ExecutionEngineFuzzTest is Test {
 
     // ========================================================================
     // 10. testFuzz_feeSplit_invariant
-    //     For any tip and feeBps, fee + proverPayout == payout.
-    //     No wei is lost or created.
+    //     Request, wait a fuzzed time inside the decay window, claim, submit.
+    //     Prover gets payout - fee and the fee recipient gets fee, where
+    //     payout is the decayed tip and fee = payout * feeBps / 10000.
     // ========================================================================
 
-    function testFuzz_feeSplit_invariant(uint256 tip, uint256 feeBps) public {
+    function testFuzz_feeSplit_invariant(uint256 tip, uint256 feeBps, uint256 elapsed) public {
         tip = bound(tip, engine.MIN_TIP(), 10 ether);
         feeBps = bound(feeBps, 0, 1000); // MAX_FEE_BPS
+        elapsed = bound(elapsed, 0, engine.TIP_DECAY_PERIOD() - 1);
 
         vm.prank(deployer);
         engine.setProtocolFee(feeBps);
 
-        // Calculate fee split the same way the contract does
-        uint256 fee = (tip * feeBps) / 10000;
-        uint256 proverPayout = tip - fee;
+        vm.prank(requester);
+        uint256 requestId = engine.requestExecution{value: tip}(imageId, inputDigest, inputUrl, address(0), 3600, 0);
 
-        // Invariant: no wei lost
-        assertEq(fee + proverPayout, tip, "Fee + proverPayout must equal total tip");
+        vm.warp(block.timestamp + elapsed);
 
-        // Fee should never exceed tip
-        assertLe(fee, tip, "Fee must never exceed tip");
+        vm.prank(prover);
+        engine.claimExecution(requestId);
 
-        // At max fee (10%), fee should be at most 10% of tip
-        if (feeBps == 1000) {
-            assertEq(fee, tip / 10, "At 10% fee, fee should be tip/10");
-        }
+        // Linear decay from tip to tip/2 over TIP_DECAY_PERIOD
+        uint256 payout = tip - (tip * elapsed) / (engine.TIP_DECAY_PERIOD() * 2);
+        uint256 fee = (payout * feeBps) / 10000;
 
-        // At zero fee, prover gets everything
-        if (feeBps == 0) {
-            assertEq(proverPayout, tip, "At 0% fee, prover gets everything");
-            assertEq(fee, 0, "At 0% fee, fee should be 0");
-        }
+        uint256 proverBalanceBefore = prover.balance;
+        uint256 feeRecipientBalanceBefore = feeRecipient.balance;
+
+        vm.prank(prover);
+        engine.submitProof(requestId, hex"deadbeef", hex"cafebabe");
+
+        uint256 proverReceived = prover.balance - proverBalanceBefore;
+        uint256 feeReceived = feeRecipient.balance - feeRecipientBalanceBefore;
+
+        assertEq(feeReceived, fee, "Fee recipient must get payout * feeBps / 10000");
+        assertEq(proverReceived, payout - fee, "Prover must get payout - fee");
+        assertEq(proverReceived + feeReceived, payout, "Prover + fee recipient must equal the decayed payout");
+
+        (, uint256 earnings) = engine.getProverStats(prover);
+        assertEq(earnings, payout - fee, "Prover earnings must match the amount paid");
     }
 
     // ========================================================================
