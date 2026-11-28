@@ -1,7 +1,7 @@
 /**
  * Tests for the standalone checkHealth() and checkReady() functions.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { checkHealth, checkReady } from '../health';
 import type { IndexerHealthResponse, IndexerReadyResponse } from '../health';
 import { ServiceHealthError, TimeoutError, NetworkError } from '../errors';
@@ -48,6 +48,7 @@ function jsonResponse(body: unknown, status: number): Response {
 describe('checkHealth', () => {
   afterEach(() => {
     restoreFetch();
+    vi.useRealTimers();
   });
 
   it('returns a typed health response when the indexer is healthy', async () => {
@@ -170,6 +171,7 @@ describe('checkHealth', () => {
   });
 
   it('defaults to 5000ms timeout', async () => {
+    vi.useFakeTimers();
     mockFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
       return new Promise<Response>((_resolve, reject) => {
         if (init?.signal) {
@@ -182,12 +184,23 @@ describe('checkHealth', () => {
       });
     });
 
-    try {
-      await checkHealth('http://localhost:8081', { timeout: 10 });
-    } catch (e) {
-      expect(e).toBeInstanceOf(TimeoutError);
-      expect((e as TimeoutError).timeoutMs).toBe(10);
-    }
+    // No timeout option, so the default applies.
+    let settled = false;
+    const outcome = checkHealth('http://localhost:8081').then(
+      () => 'resolved',
+      (e: unknown) => e,
+    ).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
+
+    const err = await outcome;
+    expect(err).toBeInstanceOf(TimeoutError);
+    expect((err as TimeoutError).timeoutMs).toBe(5000);
   });
 
   it('strips trailing slash from indexer URL', async () => {

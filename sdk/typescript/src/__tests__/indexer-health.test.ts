@@ -1,9 +1,9 @@
 /**
  * Tests for Client.indexerHealth()
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Client } from '../client';
-import { ServiceHealthError, TimeoutError, NetworkError } from '../errors';
+import { ServiceHealthError, TimeoutError, NetworkError, WorldZKError } from '../errors';
 
 // We mock the global fetch function to simulate indexer responses.
 const originalFetch = globalThis.fetch;
@@ -19,6 +19,7 @@ function restoreFetch() {
 describe('Client.indexerHealth', () => {
   afterEach(() => {
     restoreFetch();
+    vi.useRealTimers();
   });
 
   it('returns typed health response when indexer is healthy', async () => {
@@ -166,8 +167,8 @@ describe('Client.indexerHealth', () => {
   });
 
   it('defaults to 5000ms timeout', async () => {
-    // Verify the default timeout is 5000ms by checking the TimeoutError message
-    // We use a very short custom timeout here to actually trigger it in tests
+    // No timeout option; fake timers check that the call times out at 5000 ms.
+    vi.useFakeTimers();
     mockFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
       return new Promise<Response>((_resolve, reject) => {
         if (init?.signal) {
@@ -181,12 +182,22 @@ describe('Client.indexerHealth', () => {
 
     const client = new Client({ indexerUrl: 'http://localhost:8081' });
 
-    try {
-      await client.indexerHealth({ timeout: 10 });
-    } catch (e) {
-      expect(e).toBeInstanceOf(TimeoutError);
-      expect((e as TimeoutError).timeoutMs).toBe(10);
-    }
+    let settled = false;
+    const outcome = client.indexerHealth().then(
+      () => 'resolved',
+      (e: unknown) => e,
+    ).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
+
+    const err = await outcome;
+    expect(err).toBeInstanceOf(TimeoutError);
+    expect((err as TimeoutError).timeoutMs).toBe(5000);
   });
 
   it('handles missing fields gracefully', async () => {
@@ -207,6 +218,7 @@ describe('Client.indexerHealth', () => {
 
   it('ServiceHealthError extends WorldZKError', async () => {
     const err = new ServiceHealthError('degraded', 100, 5);
+    expect(err).toBeInstanceOf(WorldZKError);
     expect(err.name).toBe('ServiceHealthError');
     expect(err.status).toBe('degraded');
     expect(err.lastIndexedBlock).toBe(100);

@@ -30,6 +30,10 @@ function jsonResponse(body: unknown, status = 200): Response {
 // ---------------------------------------------------------------------------
 
 describe('WorldZK constructor', () => {
+  afterEach(() => {
+    restoreFetch();
+  });
+
   it('uses defaults when no arguments are provided', () => {
     const zk = new WorldZK();
     // We cannot inspect private fields directly, but we can observe behavior
@@ -52,7 +56,6 @@ describe('WorldZK constructor', () => {
     const zk = new WorldZK('http://my-host:9090/');
     await zk.health();
     expect(capturedUrl).toBe('http://my-host:9090/health');
-    restoreFetch();
   });
 
   it('accepts an options object', () => {

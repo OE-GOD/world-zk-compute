@@ -405,6 +405,12 @@ describe('ExecutionEngineClient', () => {
     ['cancelExecution', (c) => c.cancelRequest(1n)],
     ['claimExecution', (c) => c.disputeResult(1n)],
     ['pause', (c) => c.pause()],
+    ['unpause', (c) => c.unpause()],
+    ['setProtocolFee', (c) => c.setProtocolFee(100n)],
+    ['setFeeRecipient', (c) => c.setFeeRecipient('0x2222222222222222222222222222222222222222')],
+    ['setReputation', (c) => c.setReputation('0x3333333333333333333333333333333333333333')],
+    ['transferOwnership', (c) => c.transferOwnership('0x4444444444444444444444444444444444444444')],
+    ['acceptOwnership', (c) => c.acceptOwnership()],
   ];
 
   it('rejects every write whose transaction was mined but reverted', async () => {

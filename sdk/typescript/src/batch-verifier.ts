@@ -31,7 +31,7 @@ const DEFAULT_RETRY_DELAY_MS = 2000;
 
 /**
  * Tracks timing for completed steps to estimate time remaining.
- * Exported for testing.
+ * Exported from the package (index.ts), so it is part of the public API.
  */
 export class ProgressTracker {
   private stepTimestamps: number[] = [];
@@ -73,7 +73,7 @@ export class ProgressTracker {
     return Math.round(avg * remainingSteps);
   }
 
-  /** Reset for testing purposes. */
+  /** The start time: the constructor's startTime, or Date.now() at construction. */
   getStartTime(): number {
     return this.startTime;
   }
