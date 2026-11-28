@@ -214,6 +214,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -233,6 +235,12 @@ jobs:
         run: |
           cd sdk/python
           ruff check .
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Build contract artifacts (read by tests/test_abi_matches_artifacts.py)
+        run: cd contracts && forge build --skip test --skip script
 
       - name: Run tests
         run: |

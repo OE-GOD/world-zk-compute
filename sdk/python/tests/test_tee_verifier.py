@@ -221,6 +221,15 @@ class TestVerifierInit:
         )
         assert verifier._gas_limit == 1_000_000
 
+    def test_init_without_private_key(self):
+        verifier = TEEVerifier(
+            rpc_url=FAKE_RPC_URL,
+            private_key=None,
+            contract_address=FAKE_CONTRACT,
+        )
+        assert verifier.account_address is None
+        assert verifier.address.lower() == FAKE_CONTRACT
+
 
 class TestSubmitResult:
     """Tests for TEEVerifier.submit_result."""
@@ -405,6 +414,16 @@ class TestSendTx:
 
         signed_tx = verifier._account.sign_transaction.call_args.args[0]
         assert signed_tx["gas"] == 500_000
+
+    def test_without_private_key_raises_before_building(self):
+        verifier = self._verifier_with_chain(status=1)
+        verifier._account = None
+        fn = MagicMock()
+
+        with pytest.raises(RuntimeError, match="private key"):
+            verifier._send_tx(fn)
+        fn.build_transaction.assert_not_called()
+        verifier._w3.eth.send_raw_transaction.assert_not_called()
 
     def test_reverted_transaction_raises(self):
         verifier = self._verifier_with_chain(status=0)

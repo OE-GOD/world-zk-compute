@@ -3,8 +3,9 @@
 The SDK's ABIs are written by hand. An entry whose input types differ from the
 contract's has a different selector (function) or topic (event): the call
 reverts, or the event is never matched. The Foundry artifacts in
-``contracts/out`` are the reference (``cd contracts && forge build``); the tests
-are skipped when they are not there.
+``contracts/out`` are the reference (``cd contracts && forge build``). When they
+are not there the tests are skipped, or fail if the ``CI`` environment variable
+is set, so a CI job that forgets to build them does not pass by skipping.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ _CASES = [
 ]
 
 _KINDS = ("function", "event", "error")
+
+_IN_CI = os.environ.get("CI", "").lower() not in ("", "0", "false")
 
 
 def _type(param: dict) -> str:
@@ -72,7 +75,10 @@ def _details(entry: dict) -> dict:
 def test_sdk_abi_matches_artifact(artifact: str, sdk_abi: list[dict]) -> None:
     path = os.path.join(_OUT_DIR, artifact)
     if not os.path.exists(path):
-        pytest.skip(f"{path} not found; run `forge build` in contracts/")
+        message = f"{path} not found; run `forge build` in contracts/"
+        if _IN_CI:
+            pytest.fail(message)
+        pytest.skip(message)
     with open(path) as f:
         compiled = {_signature(e): e for e in json.load(f)["abi"] if e["type"] in _KINDS}
 

@@ -28,8 +28,9 @@ Example usage::
 
 from __future__ import annotations
 
-import json
 import logging
+import math
+from decimal import Decimal
 
 logger = logging.getLogger(__name__)
 
@@ -114,17 +115,17 @@ def compute_input_hash(features: list[float]) -> str:
     """Compute input hash from a feature vector.
 
     This matches the enclave's computation:
-    ``keccak256(json.dumps(features, separators=(',', ':')))``
-
-    The features are JSON-serialized in compact form (no spaces) and
-    then hashed. The JSON format must exactly match what Rust's
-    ``serde_json::to_vec`` produces for a ``Vec<f64>``.
+    ``keccak256(serde_json::to_vec(&features))``, using
+    :func:`_serialize_f64_list` for the JSON bytes.
 
     Args:
         features: List of float feature values.
 
     Returns:
         ``0x``-prefixed hex string of the 32-byte keccak256 hash.
+
+    Raises:
+        ValueError: If any feature is NaN or infinite.
     """
     json_bytes = _serialize_f64_list(features)
     return "0x" + _keccak256(json_bytes).hex()
@@ -134,13 +135,17 @@ def compute_result_hash(scores: list[float]) -> str:
     """Compute result hash from prediction scores.
 
     This matches the enclave's computation:
-    ``keccak256(json.dumps(scores, separators=(',', ':')))``
+    ``keccak256(serde_json::to_vec(&scores))``, using
+    :func:`_serialize_f64_list` for the JSON bytes.
 
     Args:
         scores: List of float prediction scores.
 
     Returns:
         ``0x``-prefixed hex string of the 32-byte keccak256 hash.
+
+    Raises:
+        ValueError: If any score is NaN or infinite.
     """
     json_bytes = _serialize_f64_list(scores)
     return "0x" + _keccak256(json_bytes).hex()
@@ -175,29 +180,57 @@ def compute_result_hash_from_bytes(result_bytes: bytes) -> str:
     return "0x" + _keccak256(result_bytes).hex()
 
 
+def _format_f64(value: float) -> str:
+    """Format one finite f64 the way serde_json writes it.
+
+    Same rule as ``formatF64`` in the TypeScript SDK (``sdk/typescript/src/hash.ts``):
+    both use the shortest digit string that reads back as the same number, then
+    - leading-digit exponent from -5 to 15: plain decimal, with ``.0`` added to
+      whole numbers (``1.0``, ``0.00001``, ``1000000000000000.0``);
+    - any other exponent: scientific with an explicit sign (``1e+16``, ``2.5e-6``);
+    - negative zero keeps its sign (``-0.0``).
+
+    Raises:
+        ValueError: If the value is NaN or infinite. serde_json would write
+            ``null``, which no f64 reads back as; the Rust and TypeScript SDKs
+            refuse these values too.
+    """
+    try:
+        v = float(value)
+    except OverflowError:
+        raise ValueError(f"f64 values must be finite (no NaN or Infinity), got {value!r}") from None
+    if not math.isfinite(v):
+        raise ValueError(f"f64 values must be finite (no NaN or Infinity), got {v!r}")
+    sign = "-" if math.copysign(1.0, v) < 0 else ""
+    a = abs(v)
+    if a == 0:
+        return sign + "0.0"
+    # repr() gives the shortest round-trip digits; Decimal splits them out.
+    _, digit_tuple, dec_exp = Decimal(repr(a)).as_tuple()
+    raw = "".join(map(str, digit_tuple))
+    exp = len(raw) + dec_exp - 1
+    digits = raw.rstrip("0")
+    if -5 <= exp <= 15:
+        if len(digits) - 1 <= exp:
+            return sign + digits + "0" * (exp + 1 - len(digits)) + ".0"
+        if exp >= 0:
+            return sign + digits[: exp + 1] + "." + digits[exp + 1 :]
+        return sign + "0." + "0" * (-exp - 1) + digits
+    fraction = "." + digits[1:] if len(digits) > 1 else ""
+    return sign + digits[0] + fraction + "e" + ("-" if exp < 0 else "+") + str(abs(exp))
+
+
 def _serialize_f64_list(values: list[float]) -> bytes:
-    """Serialize a list of floats to JSON bytes matching Rust's serde_json.
+    """Serialize a list of floats to the JSON bytes Rust's serde_json produces.
 
-    Rust's serde_json serializes f64 values with the following rules:
-    - Integers like 1.0 are serialized as ``1.0`` (not ``1``)
-    - No spaces after commas or colons
-
-    Python's json.dumps by default serializes 1.0 as ``1.0`` when using
-    ``float`` type, which matches Rust.
+    Matches ``serde_json::to_vec(&Vec<f64>)``: no spaces, and each number laid
+    out as serde_json lays it out (see :func:`_format_f64`). Values are
+    converted with ``float()``, so ``1`` is written as ``1.0``.
 
     Returns:
         JSON bytes (e.g. ``b'[1.0,2.5,3.7]'``).
+
+    Raises:
+        ValueError: If any value is NaN or infinite.
     """
-    # Use compact separators to match serde_json (no spaces)
-    json_str = json.dumps(values, separators=(",", ":"))
-
-    # Python's json.dumps serializes float values that are exact integers
-    # without a decimal point: 1.0 -> "1.0" only if the value is a Python float.
-    # However, json.dumps may output "1.0" or "1" depending on the Python version
-    # and the actual representation. We need to ensure ".0" is present for
-    # values that are exact integers to match Rust's serde_json behavior.
-    #
-    # Actually, Python's json.dumps for float(1.0) outputs "1.0" by default,
-    # which matches Rust. Let's verify and fix if needed.
-
-    return json_str.encode("utf-8")
+    return ("[" + ",".join(_format_f64(v) for v in values) + "]").encode("utf-8")
