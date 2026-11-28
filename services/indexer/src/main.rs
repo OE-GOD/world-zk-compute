@@ -1169,6 +1169,92 @@ mod tests {
         Arc::new(EventBroadcaster::with_max_connections(64, 100))
     }
 
+    // -- Event to WebSocket conversion --
+
+    /// `0x` followed by `byte` in hex, `n` times.
+    fn hex_of(byte: u8, n: usize) -> String {
+        format!("0x{}", format!("{byte:02x}").repeat(n))
+    }
+
+    #[test]
+    fn test_tee_event_to_ws_event_each_kind() {
+        let cases = [
+            (
+                TEEEvent::ResultSubmitted {
+                    result_id: B256::from([0x11; 32]),
+                    model_hash: B256::from([0x22; 32]),
+                    input_hash: B256::from([0x33; 32]),
+                    submitter: Address::from([0xab; 20]),
+                    block_number: 77,
+                },
+                "ResultSubmitted",
+                serde_json::json!({
+                    "result_id": hex_of(0x11, 32),
+                    "model_hash": hex_of(0x22, 32),
+                    "input_hash": hex_of(0x33, 32),
+                    "submitter": hex_of(0xab, 20),
+                    "block_number": 77,
+                }),
+            ),
+            (
+                TEEEvent::ResultChallenged {
+                    result_id: B256::from([0x55; 32]),
+                    challenger: Address::from([0xcd; 20]),
+                },
+                "ResultChallenged",
+                serde_json::json!({
+                    "result_id": hex_of(0x55, 32),
+                    "challenger": hex_of(0xcd, 20),
+                }),
+            ),
+            (
+                TEEEvent::ResultFinalized {
+                    result_id: B256::from([0x77; 32]),
+                },
+                "ResultFinalized",
+                serde_json::json!({ "result_id": hex_of(0x77, 32) }),
+            ),
+            (
+                TEEEvent::ResultExpired {
+                    result_id: B256::from([0x88; 32]),
+                },
+                "ResultExpired",
+                serde_json::json!({ "result_id": hex_of(0x88, 32) }),
+            ),
+            (
+                TEEEvent::DisputeResolved {
+                    result_id: B256::from([0x99; 32]),
+                    prover_won: true,
+                },
+                "DisputeResolved",
+                serde_json::json!({ "result_id": hex_of(0x99, 32), "prover_won": true }),
+            ),
+            (
+                TEEEvent::DisputeResolved {
+                    result_id: B256::from([0xaa; 32]),
+                    prover_won: false,
+                },
+                "DisputeResolved",
+                serde_json::json!({ "result_id": hex_of(0xaa, 32), "prover_won": false }),
+            ),
+        ];
+
+        // Convert and broadcast each event, as poll_and_index does.
+        let broadcaster = EventBroadcaster::new(64);
+        let mut rx = broadcaster.subscribe();
+        for (event, event_type, data) in &cases {
+            let ws_event = tee_event_to_ws_event(event);
+            assert_eq!(ws_event.event_type, *event_type);
+            assert_eq!(ws_event.data, *data, "data of {event_type}");
+            broadcaster.broadcast(ws_event);
+        }
+        for (_, event_type, data) in &cases {
+            let received = rx.try_recv().unwrap();
+            assert_eq!(received.event_type, *event_type);
+            assert_eq!(received.data, *data);
+        }
+    }
+
     // -- Database CRUD tests --
 
     #[test]

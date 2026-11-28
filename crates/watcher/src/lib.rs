@@ -546,4 +546,40 @@ mod tests {
             panic!("unexpected variant");
         }
     }
+
+    /// A `DisputeResolved(bytes32 indexed,bool)` log as the contract emits it.
+    fn dispute_resolved_log(result_id: B256, prover_won: bool) -> Log {
+        use alloy::primitives::LogData;
+        use alloy::sol_types::SolValue;
+
+        let topic0 = B256::from(tee_events::event_signature("DisputeResolved(bytes32,bool)"));
+        Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data: LogData::new_unchecked(
+                    vec![topic0, result_id],
+                    prover_won.abi_encode().into(),
+                ),
+            },
+            block_number: Some(7),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_parse_log_dispute_resolved() {
+        let result_id = B256::from([0xab; 32]);
+        for won in [true, false] {
+            match parse_log(&dispute_resolved_log(result_id, won)) {
+                Some(TEEEvent::DisputeResolved {
+                    result_id: rid,
+                    prover_won,
+                }) => {
+                    assert_eq!(rid, result_id);
+                    assert_eq!(prover_won, won, "prover_won decoded wrong");
+                }
+                other => panic!("expected DisputeResolved, got {other:?}"),
+            }
+        }
+    }
 }

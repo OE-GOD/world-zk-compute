@@ -1,11 +1,13 @@
 //! Integration tests for the EventWatcher against a local Anvil instance.
 //!
 //! Each test spawns its own Anvil node, deploys a minimal EventEmitter
-//! contract that emits the same events as TEEMLVerifier, and verifies that
-//! `EventWatcher` correctly detects and parses each event type.
+//! contract that emits four of the five TEEMLVerifier events
+//! (ResultSubmitted, ResultChallenged, ResultFinalized, ResultExpired), and
+//! checks that `EventWatcher` detects and parses them. DisputeResolved is not
+//! emitted here; its decoding is tested in crates/watcher's unit tests.
 //!
 //! All tests are `#[ignore]` — run with:
-//!   cd services/operator && cargo test watcher_integration -- --ignored --nocapture
+//!   cargo test -p tee-operator --test watcher_integration -- --ignored --nocapture
 //!
 //! Prerequisites: `anvil` and `solc` must be installed.
 

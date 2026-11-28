@@ -54,24 +54,23 @@ fn chaos_circuit_breaker_rapid_state_transitions() {
 
 #[test]
 fn chaos_circuit_breaker_concurrent_access() {
+    // The recovery timeout is long enough that the breaker cannot reach
+    // HalfOpen during the test.
     let config = CircuitBreakerConfig {
         failure_threshold: 5,
-        recovery_timeout: Duration::from_secs(1),
+        recovery_timeout: Duration::from_secs(60),
         success_threshold_for_close: 2,
     };
     let cb = Arc::new(CircuitBreaker::new(config));
 
+    // 20 threads record 100 failures each, far past the threshold of 5.
     let handles: Vec<_> = (0..20)
-        .map(|i| {
+        .map(|_| {
             let cb = cb.clone();
             std::thread::spawn(move || {
                 for _ in 0..100 {
                     let _ = cb.allow_request();
-                    if i % 2 == 0 {
-                        cb.record_failure();
-                    } else {
-                        cb.record_success();
-                    }
+                    cb.record_failure();
                 }
             })
         })
@@ -81,12 +80,10 @@ fn chaos_circuit_breaker_concurrent_access() {
         h.join().unwrap();
     }
 
-    // Should be in a valid state (not crashed)
-    let state = cb.state();
-    assert!(
-        state == State::Closed || state == State::Open || state == State::HalfOpen,
-        "Invalid state after concurrent access"
-    );
+    // The breaker tripped once; failures while Open do not trip it again.
+    assert_eq!(cb.state(), State::Open);
+    assert!(cb.allow_request().is_err());
+    assert_eq!(cb.trip_count(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -143,11 +140,12 @@ fn chaos_rate_limiter_concurrent_flood() {
         max_ips: 1000,
     }));
 
+    // 10 threads send from 200 distinct IPs each: 2000 IPs, twice max_ips.
     let handles: Vec<_> = (0..10)
         .map(|thread_id| {
             let limiter = limiter.clone();
             std::thread::spawn(move || {
-                for i in 0..100 {
+                for i in 0..200 {
                     let ip = format!("10.{}.{}.{}", thread_id, i / 256, i % 256);
                     let _ = limiter.check(&ip);
                 }
@@ -159,8 +157,8 @@ fn chaos_rate_limiter_concurrent_flood() {
         h.join().unwrap();
     }
 
-    // Should be bounded and not panic
-    assert!(limiter.tracked_ips() <= 1000);
+    // Each new IP past the bound evicts one, so exactly max_ips are tracked.
+    assert_eq!(limiter.tracked_ips(), 1000);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,10 +1,11 @@
-//! Integration tests for operator crash recovery, dispute lifecycle, and
-//! notification failure resilience.
+//! Integration tests for operator crash recovery (StateStore), dispute
+//! pruning, webhook health status, the circuit breaker, and the binary's
+//! printed output.
 //!
 //! Run with: `cargo test --test operator_integration`
 
 use std::collections::HashMap;
-use tee_operator::store::{OperatorState, ProcessedEventTracker};
+use tee_operator::store::{OperatorState, ProcessedEventTracker, StateStore};
 
 // ─── Crash recovery: state file persistence ───────────────────────────
 
@@ -13,7 +14,7 @@ fn test_crash_recovery_state_file_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("operator-state.json");
 
-    // Simulate operator writing state before shutdown
+    // State the operator saves before shutdown
     let state = OperatorState {
         last_polled_block: 12345,
         active_disputes: {
@@ -29,21 +30,14 @@ fn test_crash_recovery_state_file_roundtrip() {
             t
         },
     };
+    StateStore::new(&state_path).save(&state).unwrap();
 
-    // Atomic write: write to .tmp, then rename
-    let tmp_path = state_path.with_extension("json.tmp");
-    let json = serde_json::to_string_pretty(&state).unwrap();
-    std::fs::write(&tmp_path, &json).unwrap();
-    std::fs::rename(&tmp_path, &state_path).unwrap();
+    // Restart: a new store on the same path loads the saved state
+    let loaded = StateStore::new(&state_path).load_or_default();
 
-    // Simulate operator restart — read state back
-    let loaded_json = std::fs::read_to_string(&state_path).unwrap();
-    let loaded: OperatorState = serde_json::from_str(&loaded_json).unwrap();
-
+    assert_eq!(loaded, state);
     assert_eq!(loaded.last_polled_block, 12345);
-    assert_eq!(loaded.active_disputes.len(), 2);
     assert_eq!(loaded.active_disputes.get("0xaabb"), Some(&1700000000));
-    assert_eq!(loaded.processed_event_ids.len(), 2);
     assert!(loaded.processed_event_ids.contains("0xdeadbeef:0"));
 }
 
@@ -51,38 +45,22 @@ fn test_crash_recovery_state_file_roundtrip() {
 fn test_crash_recovery_missing_state_file_starts_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("nonexistent-state.json");
-
-    // When state file doesn't exist, operator starts from defaults
     assert!(!state_path.exists());
 
-    let state = if state_path.exists() {
-        let json = std::fs::read_to_string(&state_path).unwrap();
-        serde_json::from_str(&json).unwrap()
-    } else {
-        OperatorState::default()
-    };
+    let state = StateStore::new(&state_path).load_or_default();
 
-    assert_eq!(state.last_polled_block, 0);
-    assert!(state.active_disputes.is_empty());
-    assert!(state.processed_event_ids.is_empty());
+    assert_eq!(state, OperatorState::default());
 }
 
 #[test]
 fn test_crash_recovery_corrupt_state_file_falls_back_to_default() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("corrupt-state.json");
-
-    // Write corrupt data
     std::fs::write(&state_path, "NOT VALID JSON {{{").unwrap();
 
-    // Operator should fall back to default on corrupt state
-    let state: OperatorState = match std::fs::read_to_string(&state_path) {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-        Err(_) => OperatorState::default(),
-    };
+    let state = StateStore::new(&state_path).load_or_default();
 
-    assert_eq!(state.last_polled_block, 0);
-    assert!(state.active_disputes.is_empty());
+    assert_eq!(state, OperatorState::default());
 }
 
 #[test]
@@ -101,76 +79,6 @@ fn test_crash_recovery_partial_state_file_uses_defaults_for_missing() {
     assert!(state.processed_event_ids.is_empty());
 }
 
-// ─── Dispute lifecycle ────────────────────────────────────────────────
-
-#[test]
-fn test_dispute_lifecycle_track_and_resolve() {
-    let mut state = OperatorState::default();
-    let now = 1700000000u64;
-    let dispute_window = 3600u64; // 1 hour
-
-    // Step 1: Challenge detected → track dispute
-    let result_id = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-    state
-        .active_disputes
-        .insert(result_id.to_string(), now + dispute_window);
-    assert_eq!(state.active_disputes.len(), 1);
-
-    // Step 2: Proof submitted (dispute still active until resolved)
-    assert!(state.active_disputes.contains_key(result_id));
-
-    // Step 3: Dispute resolved → remove from tracking
-    state.active_disputes.remove(result_id);
-    assert!(state.active_disputes.is_empty());
-}
-
-#[test]
-fn test_dispute_lifecycle_multiple_concurrent() {
-    let mut state = OperatorState::default();
-    let now = 1700000000u64;
-
-    // Track 5 concurrent disputes
-    for i in 0..5 {
-        let result_id = format!("0x{:064x}", i);
-        state
-            .active_disputes
-            .insert(result_id, now + 3600 + (i * 60) as u64);
-    }
-    assert_eq!(state.active_disputes.len(), 5);
-
-    // Resolve disputes 0 and 2
-    state.active_disputes.remove(&format!("0x{:064x}", 0));
-    state.active_disputes.remove(&format!("0x{:064x}", 2));
-    assert_eq!(state.active_disputes.len(), 3);
-
-    // Remaining disputes: 1, 3, 4
-    assert!(state.active_disputes.contains_key(&format!("0x{:064x}", 1)));
-    assert!(state.active_disputes.contains_key(&format!("0x{:064x}", 3)));
-    assert!(state.active_disputes.contains_key(&format!("0x{:064x}", 4)));
-}
-
-#[test]
-fn test_dispute_lifecycle_expired_disputes() {
-    let mut state = OperatorState::default();
-    let now = 1700010000u64;
-
-    // Add disputes with various deadlines
-    state
-        .active_disputes
-        .insert("0xaaa".to_string(), 1700000000); // expired (deadline < now)
-    state
-        .active_disputes
-        .insert("0xbbb".to_string(), 1700005000); // expired
-    state
-        .active_disputes
-        .insert("0xccc".to_string(), 1700020000); // still active
-
-    // Prune expired disputes (deadline < now)
-    state.active_disputes.retain(|_, deadline| *deadline > now);
-    assert_eq!(state.active_disputes.len(), 1);
-    assert!(state.active_disputes.contains_key("0xccc"));
-}
-
 // ─── Event deduplication ──────────────────────────────────────────────
 
 #[test]
@@ -178,28 +86,25 @@ fn test_event_deduplication_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("dedup-state.json");
 
-    // First run: process some events
+    // First run: process some events and save
     let mut state = OperatorState::default();
     state.processed_event_ids.insert("tx1:0".to_string());
     state.processed_event_ids.insert("tx1:1".to_string());
     state.processed_event_ids.insert("tx2:0".to_string());
     state.last_polled_block = 100;
+    StateStore::new(&state_path).save(&state).unwrap();
 
-    let json = serde_json::to_string_pretty(&state).unwrap();
-    std::fs::write(&state_path, &json).unwrap();
-
-    // Second run (restart): load state and check dedup
-    let loaded_json = std::fs::read_to_string(&state_path).unwrap();
-    let loaded: OperatorState = serde_json::from_str(&loaded_json).unwrap();
-
-    // Simulate receiving the same events again
-    let event_id = "tx1:0";
-    let is_duplicate = loaded.processed_event_ids.contains(event_id);
-    assert!(is_duplicate, "Event should be detected as duplicate");
-
-    let new_event = "tx3:0";
-    let is_new = !loaded.processed_event_ids.contains(new_event);
-    assert!(is_new, "New event should not be a duplicate");
+    // Second run (restart): the loaded ids still mark the events as seen
+    let loaded = StateStore::new(&state_path).load_or_default();
+    assert_eq!(loaded.last_polled_block, 100);
+    assert!(
+        loaded.processed_event_ids.contains("tx1:0"),
+        "Event should be detected as duplicate"
+    );
+    assert!(
+        !loaded.processed_event_ids.contains("tx3:0"),
+        "New event should not be a duplicate"
+    );
 }
 
 // ─── Atomic write safety ──────────────────────────────────────────────
@@ -208,16 +113,16 @@ fn test_event_deduplication_across_restarts() {
 fn test_atomic_write_no_partial_state() {
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("atomic-state.json");
+    let store = StateStore::new(&state_path);
 
-    // Write initial valid state
-    let state1 = OperatorState {
-        last_polled_block: 100,
-        ..Default::default()
-    };
-    let json1 = serde_json::to_string_pretty(&state1).unwrap();
-    std::fs::write(&state_path, &json1).unwrap();
+    store
+        .save(&OperatorState {
+            last_polled_block: 100,
+            ..Default::default()
+        })
+        .unwrap();
 
-    // Write updated state atomically
+    // Overwrite with a newer state
     let state2 = OperatorState {
         last_polled_block: 200,
         active_disputes: {
@@ -227,20 +132,14 @@ fn test_atomic_write_no_partial_state() {
         },
         ..Default::default()
     };
+    store.save(&state2).unwrap();
 
+    // save writes <path>.tmp and renames it, so no .tmp file is left
     let tmp_path = state_path.with_extension("json.tmp");
-    let json2 = serde_json::to_string_pretty(&state2).unwrap();
-    std::fs::write(&tmp_path, &json2).unwrap();
-    std::fs::rename(&tmp_path, &state_path).unwrap();
+    assert!(!tmp_path.exists(), "{tmp_path:?} left behind by save");
 
-    // Verify .tmp file doesn't exist
-    assert!(!tmp_path.exists());
-
-    // Verify state was fully updated (not partial)
-    let loaded_json = std::fs::read_to_string(&state_path).unwrap();
-    let loaded: OperatorState = serde_json::from_str(&loaded_json).unwrap();
-    assert_eq!(loaded.last_polled_block, 200);
-    assert_eq!(loaded.active_disputes.len(), 1);
+    // The file holds the whole newer state
+    assert_eq!(store.load_or_default(), state2);
 }
 
 // ─── Dispute pruning (lib.rs public API) ──────────────────────────────

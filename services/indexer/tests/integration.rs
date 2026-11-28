@@ -4,7 +4,7 @@
 //! 1. REST endpoints (/results, /stats, /health) -- response format, status codes, headers
 //! 2. WebSocket event subscription and filtering
 //! 3. Database query correctness with in-memory SQLite
-//! 4. Poll interval behavior (mocked)
+//! 4. Poll interval config, storage cursor and broadcaster basics
 
 #[path = "../src/main.rs"]
 #[allow(dead_code)]
@@ -1030,7 +1030,7 @@ mod db_correctness {
 }
 
 // ===========================================================================
-// 4. Poll interval behavior
+// 4. Poll interval config, storage cursor and broadcaster basics
 // ===========================================================================
 
 mod poll_behavior {
@@ -1075,19 +1075,19 @@ mod poll_behavior {
         std::env::remove_var("POLL_INTERVAL_SECS");
     }
 
-    /// Verify that storage can persist block state correctly, simulating
-    /// what poll_and_index does after processing events.
+    /// Storage keeps the last indexed block across set/get calls. Does not
+    /// call poll_and_index; main.rs tests::test_poll_* cover that.
     #[test]
-    fn poll_state_tracking_via_storage() {
+    fn storage_cursor_round_trip() {
         let s = make_storage();
 
-        // Simulate poll cycle 1: blocks 0..100
+        // Cursor after blocks 0..100
         assert_eq!(s.get_last_indexed_block(), 0);
         s.insert_result("r1", "0xm", "0xi", "0xa", 50).unwrap();
         s.set_last_indexed_block(101).unwrap();
         assert_eq!(s.get_last_indexed_block(), 101);
 
-        // Simulate poll cycle 2: blocks 101..200
+        // Cursor after blocks 101..200
         s.insert_result("r2", "0xm", "0xi", "0xa", 150).unwrap();
         s.set_last_indexed_block(201).unwrap();
         assert_eq!(s.get_last_indexed_block(), 201);
@@ -1095,10 +1095,9 @@ mod poll_behavior {
         assert_eq!(s.get_total_results(), 2);
     }
 
-    /// Verify that apply_event followed by storage queries produce
-    /// consistent state, simulating the poll loop behavior.
+    /// Storage queries after apply_event return the applied events.
     #[test]
-    fn poll_apply_events_and_query() {
+    fn apply_events_then_query() {
         let s = make_storage();
 
         let events = vec![
@@ -1136,8 +1135,9 @@ mod poll_behavior {
         assert_eq!(stats.total_challenged, 1);
     }
 
-    /// Test that the event-to-websocket conversion produces correct event types
-    /// by broadcasting events and verifying they are received via the broadcast channel.
+    /// Hand-built WsEvents of each type are received in order on the broadcast
+    /// channel. The TEEEvent to WsEvent conversion is private to main.rs and is
+    /// tested there (tests::test_tee_event_to_ws_event_each_kind).
     #[test]
     fn broadcast_all_event_types() {
         let broadcaster = EventBroadcaster::new(64);
@@ -1164,9 +1164,9 @@ mod poll_behavior {
         }
     }
 
-    /// Verify that the broadcaster active_connections tracking works correctly.
+    /// A new broadcaster has no active connections and the given maximum.
     #[test]
-    fn broadcaster_active_connections_tracking() {
+    fn new_broadcaster_defaults() {
         let broadcaster = EventBroadcaster::with_max_connections(64, 5);
         assert_eq!(broadcaster.active_connections(), 0);
         assert_eq!(broadcaster.max_connections(), 5);
