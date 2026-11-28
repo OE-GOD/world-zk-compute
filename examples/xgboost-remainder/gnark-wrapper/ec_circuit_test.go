@@ -13,6 +13,10 @@ import (
 	"github.com/consensys/gnark/test"
 )
 
+// ProverSucceeded and ProverFailed run gnark's test engine and constraint
+// solver under plain go test. Groth16 setup, prove and verify run only with
+// go test -tags=prover_checks.
+
 func TestECCircuit_Compile_1Mul(t *testing.T) {
 	config := ECCircuitConfig{NumMulOps: 1, NumAddOps: 0}
 	circuit := AllocateECCircuit(config)
@@ -45,7 +49,7 @@ func TestECCircuit_Prove_1Mul(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("EC circuit (1 mul) proof verified")
+	t.Log("EC circuit (1 mul) valid witness accepted")
 }
 
 func TestECCircuit_Prove_1Add(t *testing.T) {
@@ -60,7 +64,7 @@ func TestECCircuit_Prove_1Add(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("EC circuit (1 add) proof verified")
+	t.Log("EC circuit (1 add) valid witness accepted")
 }
 
 func TestECCircuit_Prove_2Mul_1Add(t *testing.T) {
@@ -75,7 +79,61 @@ func TestECCircuit_Prove_2Mul_1Add(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("EC circuit (2 mul, 1 add) proof verified")
+	t.Log("EC circuit (2 mul, 1 add) valid witness accepted")
+}
+
+// The two EC rejection tests below skip gnark's test engine: with it on, the
+// check stops with "compilation is not deterministic" once the engine has
+// failed on the invalid witness. The constraint solver still runs.
+
+// offsetPoint returns p + G, another point on the curve.
+func offsetPoint(p bn254.G1Affine) bn254.G1Affine {
+	_, _, g1, _ := bn254.Generators()
+	var q bn254.G1Affine
+	q.Add(&p, &g1)
+	return q
+}
+
+func TestECCircuit_RejectsWrongMulResult(t *testing.T) {
+	config := ECCircuitConfig{NumMulOps: 2, NumAddOps: 1}
+	circuit := AllocateECCircuit(config)
+	assignment := MakeTestECAssignment(2, 1)
+	// Op 0 is 2 * (3*G); set its result to 6*G + G.
+	_, _, g1, _ := bn254.Generators()
+	var want bn254.G1Affine
+	want.ScalarMultiplication(&g1, big.NewInt(6))
+	assignment.MulResults[0] = newG1PointAssignment(offsetPoint(want))
+
+	assert := test.NewAssert(t)
+	assert.ProverFailed(
+		circuit,
+		assignment,
+		test.WithCurves(ecc.BN254),
+		test.WithBackends(backend.GROTH16),
+		test.NoTestEngine(),
+	)
+	t.Log("EC circuit correctly rejected wrong mul result")
+}
+
+func TestECCircuit_RejectsWrongAddResult(t *testing.T) {
+	config := ECCircuitConfig{NumMulOps: 2, NumAddOps: 1}
+	circuit := AllocateECCircuit(config)
+	assignment := MakeTestECAssignment(2, 1)
+	// Op 0 is 3*G + 5*G; set its result to 8*G + G.
+	_, _, g1, _ := bn254.Generators()
+	var want bn254.G1Affine
+	want.ScalarMultiplication(&g1, big.NewInt(8))
+	assignment.AddResults[0] = newG1PointAssignment(offsetPoint(want))
+
+	assert := test.NewAssert(t)
+	assert.ProverFailed(
+		circuit,
+		assignment,
+		test.WithCurves(ecc.BN254),
+		test.WithBackends(backend.GROTH16),
+		test.NoTestEngine(),
+	)
+	t.Log("EC circuit correctly rejected wrong add result")
 }
 
 func TestECCircuit_ConstraintCount(t *testing.T) {
@@ -175,7 +233,7 @@ func g1XY(p *bn254.G1Affine) [2]*big.Int {
 // Chunked EC Circuit Tests
 // ============================================================================
 
-// TestChunkedEC_SmallChunk compiles and proves a single chunk with 5 mul + 5 add.
+// TestChunkedEC_SmallChunk checks a valid witness for a single chunk with 5 mul + 5 add.
 func TestChunkedEC_SmallChunk(t *testing.T) {
 	numMul := 5
 	numAdd := 5
@@ -195,11 +253,33 @@ func TestChunkedEC_SmallChunk(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Logf("Chunked EC circuit (5 mul, 5 add, single chunk) proof verified")
+	t.Logf("Chunked EC circuit (5 mul, 5 add, single chunk) valid witness accepted")
+}
+
+// TestChunkedEC_RejectsChunkIndexEqualToTotal sets ChunkIndex == TotalChunks
+// in an otherwise valid single-chunk witness.
+func TestChunkedEC_RejectsChunkIndexEqualToTotal(t *testing.T) {
+	numMul := 1
+	numAdd := 1
+	mulBase, mulSc, mulRes, addP1, addP2, addRes := buildTestOpsData(numMul, numAdd)
+	opsDigest := ComputeOpsDigest(big.NewInt(42), mulBase, mulSc, mulRes, addP1, addP2, addRes)
+
+	config := ChunkedECConfig{NumMulOps: numMul, NumAddOps: numAdd}
+	circuit := AllocateChunkedECCircuit(config)
+	assignment := MakeTestChunkedECAssignment(numMul, numAdd, opsDigest, 1, 1)
+
+	assert := test.NewAssert(t)
+	assert.ProverFailed(
+		circuit,
+		assignment,
+		test.WithCurves(ecc.BN254),
+		test.WithBackends(backend.GROTH16),
+	)
+	t.Log("Chunked EC circuit correctly rejected ChunkIndex == TotalChunks")
 }
 
 // TestChunkedEC_MultiChunk splits 6 mul + 4 add into 2 chunks (5 ops each)
-// and proves each chunk independently.
+// and checks a valid witness for each chunk independently.
 func TestChunkedEC_MultiChunk(t *testing.T) {
 	totalMul := 6
 	totalAdd := 4
@@ -219,7 +299,7 @@ func TestChunkedEC_MultiChunk(t *testing.T) {
 	t.Logf("Chunk 0: %d mul, %d add", chunks[0].NumMulOps, chunks[0].NumAddOps)
 	t.Logf("Chunk 1: %d mul, %d add", chunks[1].NumMulOps, chunks[1].NumAddOps)
 
-	// Verify each chunk independently
+	// Check each chunk independently
 	for idx, chunkCfg := range chunks {
 		t.Run(fmt.Sprintf("chunk_%d", idx), func(t *testing.T) {
 			circuit := AllocateChunkedECCircuit(chunkCfg)
@@ -276,7 +356,7 @@ func TestChunkedEC_MultiChunk(t *testing.T) {
 				test.WithCurves(ecc.BN254),
 				test.WithBackends(backend.GROTH16),
 			)
-			t.Logf("Chunk %d (%d mul, %d add) proof verified", idx, chunkCfg.NumMulOps, chunkCfg.NumAddOps)
+			t.Logf("Chunk %d (%d mul, %d add) valid witness accepted", idx, chunkCfg.NumMulOps, chunkCfg.NumAddOps)
 		})
 	}
 }

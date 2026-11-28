@@ -1,7 +1,7 @@
 //! End-to-end integration test for the Stylus GKR DAG verifier.
 //!
-//! Loads the real 88-layer XGBoost proof fixture (the same one validated by
-//! 17 passing Solidity DAGBatchVerifierTest tests) and runs the complete
+//! Loads the real 88-layer XGBoost proof fixture (the same one the Solidity
+//! DAGBatchVerifierTest tests use) and runs the complete
 //! verification pipeline in Rust: proof decoding, transcript setup, compute
 //! layer verification, and input layer verification.
 
@@ -10,13 +10,13 @@ use gkr_verifier::test_utils::encode_circuit_desc_from_json;
 /// Full E2E verification of the 88-layer XGBoost DAG proof.
 ///
 /// This test exercises the complete Stylus GKR verifier pipeline using
-/// the same fixture validated by 17 Solidity DAGBatchVerifierTest tests:
+/// the same fixture as the Solidity DAGBatchVerifierTest tests:
 ///   - 88 compute layers
 ///   - 2 input layers (1 committed, 1 public)
 ///   - 34 input groups with 34 eval proofs
 ///   - 7 public value claims
 ///
-/// Run with: cargo test --release --no-default-features --target aarch64-apple-darwin -- e2e
+/// Run with: cargo test --release --no-default-features --target aarch64-apple-darwin -- test_e2e_dag_verify_xgboost
 #[test]
 fn test_e2e_dag_verify_xgboost() {
     let fixture_path = concat!(
@@ -331,4 +331,136 @@ fn test_extra_sumcheck_round_count_is_rejected() {
     let last = rounds.last().unwrap().clone();
     rounds.push(last);
     verify(&f, &f.proof, &f.gens, &encode_circuit_desc_from_json(&d));
+}
+
+// ------------------------------------------------------------------
+// Rejections of one changed value in an otherwise well-formed proof. These
+// get past decoding and the shape checks, so each runs the EC checks up to
+// the one that rejects it.
+// ------------------------------------------------------------------
+
+/// Count stored in the 32-byte big-endian word at `o`.
+fn word_at(proof: &[u8], o: usize) -> usize {
+    let w = &proof[o..o + 32];
+    assert!(w[..24].iter().all(|&b| b == 0), "count above 64 bits");
+    u64::from_be_bytes(w[24..].try_into().unwrap()) as usize
+}
+
+/// Offsets of the PODP zDelta and of each proof of product in the layer
+/// proof that starts at `start` (same layout as `layer_section`).
+fn layer_value_offsets(proof: &[u8], start: usize) -> (usize, Vec<usize>) {
+    let mut o = start + 64; // sum
+    o += 32 + 64 * word_at(proof, o); // messages
+    o += 128; // PODP commitD, commitDDotA
+    o += 32 + 32 * word_at(proof, o); // PODP z vector
+    let z_delta = o;
+    o += 64; // zDelta, zBeta
+    o += 32 + 64 * word_at(proof, o); // commitments
+    let pops = word_at(proof, o);
+    o += 32;
+    (z_delta, (0..pops).map(|i| o + (192 + 160) * i).collect())
+}
+
+/// Offset of the first public value claim's value. The Fiat-Shamir claims
+/// follow the layer proofs, then the public value claims.
+fn first_public_claim_value(proof: &[u8]) -> usize {
+    let (_, _, mut o) = layer_section(proof);
+    let fs_claims = word_at(proof, o);
+    o += 32;
+    for _ in 0..fs_claims {
+        o += 128; // value, blinding, commitment
+        o += 32 + 32 * word_at(proof, o); // point
+    }
+    assert!(word_at(proof, o) > 0, "fixture has no public value claims");
+    o + 32
+}
+
+/// Add the big-endian `addend` to the 32-byte word at `o`.
+fn add_to_word(proof: &mut [u8], o: usize, addend: [u8; 32]) {
+    let mut carry = 0u16;
+    for i in (0..32).rev() {
+        let s = proof[o + i] as u16 + addend[i] as u16 + carry;
+        proof[o + i] = s as u8;
+        carry = s >> 8;
+    }
+    assert_eq!(carry, 0, "word overflowed");
+}
+
+fn one() -> [u8; 32] {
+    gkr_verifier::field::U256::ONE.to_be_bytes()
+}
+
+/// Index of the first layer proof that has a proof of product.
+fn first_layer_with_pop(proof: &[u8]) -> usize {
+    let (_, starts, _) = layer_section(proof);
+    starts
+        .iter()
+        .position(|&s| !layer_value_offsets(proof, s).1.is_empty())
+        .expect("fixture has no proof of product")
+}
+
+#[test]
+#[should_panic(expected = "public input MLE mismatch")]
+fn test_public_claim_value_plus_r_is_rejected() {
+    // value + r has the same Pedersen commitment as value (r * g is the
+    // identity), so the opening check passes and only the MLE check, which
+    // compares the 256-bit value, rejects it.
+    let f = load_fixture();
+    let mut proof = f.proof.clone();
+    let o = first_public_claim_value(&proof);
+    let r = gkr_verifier::field::U256(gkr_verifier::field::FR_MOD).to_be_bytes();
+    add_to_word(&mut proof, o, r);
+    let desc = encode_circuit_desc_from_json(&f.desc);
+    verify(&f, &proof, &f.gens, &desc);
+}
+
+#[test]
+#[should_panic(expected = "sumcheck failed")]
+fn test_changed_podp_z_delta_is_rejected() {
+    // zDelta enters only the first PODP equation. It is also absorbed after
+    // the PODP challenge, so if that equation were skipped the layer's
+    // proof of product would fail instead ("PoP failed").
+    let f = load_fixture();
+    let (_, starts, _) = layer_section(&f.proof);
+    let layer = first_layer_with_pop(&f.proof);
+    let (z_delta, _) = layer_value_offsets(&f.proof, starts[layer]);
+    let mut proof = f.proof.clone();
+    add_to_word(&mut proof, z_delta, one());
+    let desc = encode_circuit_desc_from_json(&f.desc);
+    verify(&f, &proof, &f.gens, &desc);
+}
+
+#[test]
+#[should_panic(expected = "PoP failed")]
+fn test_changed_pop_response_is_rejected() {
+    // z1 of the first proof of product. If the PoP result were ignored, the
+    // next layer's sumcheck would fail instead.
+    let f = load_fixture();
+    let (_, starts, _) = layer_section(&f.proof);
+    let layer = first_layer_with_pop(&f.proof);
+    let (_, pops) = layer_value_offsets(&f.proof, starts[layer]);
+    let mut proof = f.proof.clone();
+    add_to_word(&mut proof, pops[0] + 192, one());
+    let desc = encode_circuit_desc_from_json(&f.desc);
+    verify(&f, &proof, &f.gens, &desc);
+}
+
+/// The flat circuit description this encoder writes for the fixture is the one
+/// RemainderVerifier._encodeFlatCircuitDesc sends to Stylus: StylusAdapterTest's
+/// test_verify_dag_proof_stylus_fixture_desc_matches_rust checks the same
+/// length and keccak256 on the Solidity side.
+#[test]
+fn test_fixture_circuit_desc_encoding_known_answer() {
+    use tiny_keccak::{Hasher, Keccak};
+    let fixture = load_fixture();
+    let desc = encode_circuit_desc_from_json(&fixture.desc);
+    let mut hash = [0u8; 32];
+    let mut k = Keccak::v256();
+    k.update(&desc);
+    k.finalize(&mut hash);
+    assert_eq!(desc.len(), 52384);
+    assert_eq!(
+        hex::encode(hash),
+        "f1e1926c67f38695d23c56354be2d39165347455061f1bcf98f39f575094e21d"
+    );
 }

@@ -15,15 +15,9 @@ import (
 // helpers below compute expected public outputs in it.
 var frMod = ecc.BN254.ScalarField()
 
-// TestWrapperCircuitCompiles verifies the full wrapper circuit compiles.
-func TestWrapperCircuitCompiles(t *testing.T) {
-	circuit := AllocateCircuit(SmallConfig())
-	ccs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, circuit)
-	if err != nil {
-		t.Fatalf("wrapper circuit compilation failed: %v", err)
-	}
-	t.Logf("Full wrapper circuit: %d constraints", ccs.GetNbConstraints())
-}
+// ProverSucceeded and ProverFailed run gnark's test engine and constraint
+// solver under plain go test. Groth16 setup, prove and verify run only with
+// go test -tags=prover_checks.
 
 // ============================================================
 // Small config tests (regression)
@@ -50,7 +44,7 @@ func TestSmallCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("SmallConfig Groth16 proof verified successfully")
+	t.Log("SmallConfig valid witness accepted")
 }
 
 func TestSmallCircuitRejectsInvalidWitness(t *testing.T) {
@@ -110,7 +104,7 @@ func TestMediumCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("MediumConfig Groth16 proof verified successfully")
+	t.Log("MediumConfig valid witness accepted")
 }
 
 func TestMediumCircuitRejectsInvalidWitness(t *testing.T) {
@@ -499,7 +493,7 @@ func TestVariableNumVarsCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("VariableNumVars Groth16 proof verified successfully")
+	t.Log("VariableNumVars valid witness accepted")
 }
 
 func TestVariableNumVarsCircuitRejectsInvalidWitness(t *testing.T) {
