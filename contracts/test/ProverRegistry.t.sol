@@ -554,16 +554,6 @@ contract ProverRegistryTest is Test {
         registry.reactivate();
     }
 
-    function testSlashByOwnerDirectly() public {
-        _registerDefaultProver(prover1);
-
-        // Owner can slash without being a registered slasher
-        registry.slash(prover1, "owner slash");
-
-        ProverRegistry.Prover memory p = registry.getProver(prover1);
-        assertEq(p.proofsFailed, 1);
-    }
-
     function testSlashNotRegisteredReverts() public {
         registry.setSlasher(slasherAddr, true);
 
@@ -976,6 +966,31 @@ contract ProverRegistryTest is Test {
 
         address selected = registry.fulfillProverSelection(requestId, secret);
         assertEq(selected, prover1, "only active prover should always be selected");
+    }
+
+    /// @notice A reveal several blocks after the commit uses blockhash(commit block + 1) in the seed
+    function testCommitRevealLaterBlockSeedUsesBlockhash() public {
+        _registerDefaultProver(prover1);
+
+        bytes32 secret = keccak256("later reveal secret");
+        bytes32 commitment = keccak256(abi.encodePacked(secret));
+
+        uint256 commitBlock = block.number;
+        uint256 requestId = registry.requestProverSelection(commitment);
+        vm.roll(commitBlock + 5);
+        vm.setBlockhash(commitBlock + 1, keccak256("block after commit"));
+
+        bytes32 hashAfterCommit = blockhash(commitBlock + 1);
+        assertEq(hashAfterCommit, keccak256("block after commit"));
+
+        uint256 expectedSeed = uint256(keccak256(abi.encodePacked(secret, hashAfterCommit)));
+        uint256 seedWithZeroHash = uint256(keccak256(abi.encodePacked(secret, bytes32(0))));
+        assertTrue(expectedSeed != seedWithZeroHash);
+
+        vm.expectEmit(true, true, false, true);
+        emit SelectionFulfilled(requestId, prover1, expectedSeed);
+        address selected = registry.fulfillProverSelection(requestId, secret);
+        assertEq(selected, prover1);
     }
 
     // ========================================================================

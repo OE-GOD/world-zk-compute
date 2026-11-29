@@ -4,7 +4,7 @@
 //! covering upload/download flows, access control validation, data integrity,
 //! and file-backed storage persistence.
 
-use alloy::primitives::Address;
+use alloy::primitives::{keccak256, Address, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::Signer;
 use axum::body::Body;
@@ -12,6 +12,7 @@ use axum::http::{Request, StatusCode};
 use private_input_server::{
     auth::AuthRequest, build_app, store, AppState, ErrorResponse, HealthResponse, UploadResponse,
 };
+use serde_json::json;
 use std::sync::Arc;
 use tower::util::ServiceExt;
 
@@ -128,6 +129,72 @@ async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
         .to_vec()
 }
 
+/// Start a JSON-RPC stub on 127.0.0.1:0 and return its URL. It answers the
+/// `eth_call` of `getRequest(request_id)` to `engine` with 13 words, status in
+/// word 7 and claimedBy in word 8; any other call gets a JSON-RPC error.
+async fn spawn_get_request_stub(
+    engine: Address,
+    request_id: u64,
+    status: u8,
+    claimed_by: Address,
+) -> String {
+    let mut call_data = keccak256(b"getRequest(uint256)")[..4].to_vec();
+    call_data.extend_from_slice(&U256::from(request_id).to_be_bytes::<32>());
+    let expected_data = format!("0x{}", hex::encode(call_data));
+
+    let mut words = [[0u8; 32]; 13];
+    words[0][24..].copy_from_slice(&request_id.to_be_bytes());
+    words[7][31] = status;
+    words[8][12..].copy_from_slice(claimed_by.as_slice());
+    let result = format!("0x{}", hex::encode(words.concat()));
+
+    let rpc = move |axum::Json(req): axum::Json<serde_json::Value>| {
+        let call = &req["params"][0];
+        let is_get_request = req["method"] == "eth_call"
+            && call["to"]
+                .as_str()
+                .is_some_and(|to| to.eq_ignore_ascii_case(&engine.to_string()))
+            && call["data"] == expected_data.as_str();
+        let reply = if is_get_request {
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+        } else {
+            let error = json!({"code": -32000, "message": "unexpected call"});
+            json!({"jsonrpc": "2.0", "id": req["id"], "error": error})
+        };
+        async move { axum::Json(reply) }
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stub = axum::Router::new().route("/", axum::routing::post(rpc));
+    tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    url
+}
+
+/// Upload an input for request 42 to an app that checks the claim on chain
+/// against a stub answering `status` and `claimed_by`, then fetch it signed
+/// by `signer`.
+async fn fetch_with_on_chain_claim(
+    status: u8,
+    claimed_by: Address,
+    signer: &PrivateKeySigner,
+) -> axum::response::Response {
+    let engine = Address::repeat_byte(0xee);
+    let state = Arc::new(AppState {
+        store: store::InputStore::new(),
+        rpc_url: spawn_get_request_stub(engine, 42, status, claimed_by).await,
+        engine_address: engine,
+        skip_chain_verification: false,
+    });
+    let app = test_app_with_state(state);
+
+    let upload_resp = post_upload(app.clone(), 42, b"secret".to_vec()).await;
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+
+    let auth = make_auth(signer, 42).await;
+    post_fetch(app, 42, &auth).await
+}
+
 // ===========================================================================
 // 1. Upload / Download Flow
 // ===========================================================================
@@ -171,11 +238,7 @@ async fn test_upload_empty_body_returns_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     let err: ErrorResponse = serde_json::from_slice(&body_bytes(resp).await).unwrap();
-    assert!(
-        err.error.contains("Empty body"),
-        "unexpected error: {}",
-        err.error
-    );
+    assert_eq!(err.error, "Empty body");
 }
 
 #[tokio::test]
@@ -264,6 +327,31 @@ async fn test_multiple_request_ids_are_independent() {
     let auth20 = make_auth(&signer, 20).await;
     let resp20 = post_fetch(app.clone(), 20, &auth20).await;
     assert_eq!(body_bytes(resp20).await, b"data-for-20");
+}
+
+#[tokio::test]
+async fn test_concurrent_uploads() {
+    let state = Arc::new(AppState {
+        store: store::InputStore::new(),
+        rpc_url: "http://localhost:8545".to_string(),
+        engine_address: Address::ZERO,
+        skip_chain_verification: true,
+    });
+
+    let mut handles = Vec::new();
+    for id in 0..10u64 {
+        let app = test_app_with_state(state.clone());
+        handles.push(tokio::spawn(async move {
+            let resp = post_upload(app, id, format!("payload-{}", id).into_bytes()).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    assert_eq!(state.store.len(), 10);
 }
 
 // ===========================================================================
@@ -367,7 +455,7 @@ async fn test_wrong_signer_returns_401() {
 
     let err: ErrorResponse = serde_json::from_slice(&body_bytes(resp).await).unwrap();
     assert!(
-        err.error.contains("mismatch") || err.error.contains("Address"),
+        err.error.contains("Address mismatch"),
         "unexpected error: {}",
         err.error
     );
@@ -384,9 +472,10 @@ async fn test_mismatched_request_id_returns_400() {
     let app = test_app_with_state(state);
 
     post_upload(app.clone(), 42, b"secret".to_vec()).await;
+    post_upload(app.clone(), 99, b"other".to_vec()).await;
 
     let signer = PrivateKeySigner::random();
-    // Auth body says request_id=42 but we POST to /inputs/99
+    // Auth body says request_id=42 but we POST to /inputs/99, which has input
     let auth = make_auth(&signer, 42).await;
 
     let resp = post_fetch(app.clone(), 99, &auth).await;
@@ -479,6 +568,44 @@ async fn test_invalid_address_format_returns_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn test_on_chain_claim_by_signer_returns_200() {
+    let signer = PrivateKeySigner::random();
+    let resp = fetch_with_on_chain_claim(1, signer.address(), &signer).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_bytes(resp).await, b"secret");
+}
+
+#[tokio::test]
+async fn test_on_chain_claim_by_other_prover_returns_403() {
+    let claimer = PrivateKeySigner::random();
+    let signer = PrivateKeySigner::random();
+    let resp = fetch_with_on_chain_claim(1, claimer.address(), &signer).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let err: ErrorResponse = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(
+        err.error.contains("Wrong claimer"),
+        "unexpected error: {}",
+        err.error
+    );
+}
+
+#[tokio::test]
+async fn test_on_chain_unclaimed_request_returns_403() {
+    // Status 0 (not claimed) is refused even with claimedBy = the signer.
+    let signer = PrivateKeySigner::random();
+    let resp = fetch_with_on_chain_claim(0, signer.address(), &signer).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let err: ErrorResponse = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert!(
+        err.error.contains("not in Claimed status"),
+        "unexpected error: {}",
+        err.error
+    );
+}
+
 // ===========================================================================
 // 3. Store and Retrieve Round-Trip (data integrity)
 // ===========================================================================
@@ -507,6 +634,8 @@ async fn test_upload_response_contains_correct_sha256_digest() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     let upload: UploadResponse = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(upload.request_id, 50);
+    assert_eq!(upload.size, b"digest test data".len());
     assert_eq!(upload.digest, expected_digest);
 }
 
@@ -553,7 +682,12 @@ async fn test_fetch_returns_octet_stream_content_type() {
     let resp = post_fetch(app.clone(), 60, &auth).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let ct = resp.headers().get("content-type").unwrap().to_str().unwrap();
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(ct, "application/octet-stream");
 }
 
@@ -568,7 +702,7 @@ async fn test_file_backed_storage_persists_across_stores() {
     // Phase 1: Create a store, upload data, drop the store
     {
         let store1 = store::InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap();
-        store1.put(200, b"persistent payload".to_vec());
+        store1.put(200, b"persistent payload".to_vec()).unwrap();
     }
 
     // Phase 2: Create a new store from the same directory and verify recovery
@@ -626,7 +760,7 @@ async fn test_file_backed_storage_writes_bin_file() {
     let dir = tempfile::tempdir().unwrap();
     let store = store::InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap();
 
-    store.put(55, b"check disk file".to_vec());
+    store.put(55, b"check disk file".to_vec()).unwrap();
 
     let file_path = dir.path().join("55.bin");
     assert!(file_path.exists(), "55.bin should exist on disk");
@@ -635,17 +769,38 @@ async fn test_file_backed_storage_writes_bin_file() {
 }
 
 #[tokio::test]
+async fn test_upload_answers_500_when_the_input_cannot_be_written() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("inputs");
+    let state = Arc::new(AppState {
+        store: store::InputStore::with_storage_dir(dir.clone()).unwrap(),
+        rpc_url: "http://localhost:8545".to_string(),
+        engine_address: Address::ZERO,
+        skip_chain_verification: true,
+    });
+    // The directory is gone, so the input cannot be written.
+    std::fs::remove_dir(&dir).unwrap();
+
+    let resp = post_upload(test_app_with_state(state.clone()), 77, b"lost".to_vec()).await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(state.store.is_empty());
+}
+
+#[tokio::test]
 async fn test_file_backed_storage_remove_deletes_file() {
     let dir = tempfile::tempdir().unwrap();
     let store = store::InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap();
 
-    store.put(66, b"to be removed".to_vec());
+    store.put(66, b"to be removed".to_vec()).unwrap();
     let file_path = dir.path().join("66.bin");
     assert!(file_path.exists());
 
     store.remove(66);
     assert!(!file_path.exists(), "file should be deleted after remove");
-    assert!(store.get(66).is_none(), "get should return None after remove");
+    assert!(
+        store.get(66).is_none(),
+        "get should return None after remove"
+    );
 }
 
 // ===========================================================================
@@ -729,13 +884,9 @@ async fn test_fetch_with_malformed_json_returns_error() {
         .await
         .unwrap();
 
-    // Axum returns 422 Unprocessable Entity for JSON parse failures
-    assert!(
-        resp.status() == StatusCode::BAD_REQUEST
-            || resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
-        "expected 400 or 422, got {}",
-        resp.status()
-    );
+    // Axum's Json extractor answers 400 for a body that is not JSON (422 is
+    // for valid JSON of the wrong shape).
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -750,7 +901,9 @@ async fn test_different_signers_can_fetch_same_input() {
 
     post_upload(app.clone(), 42, b"shared input".to_vec()).await;
 
-    // Two different signers can both fetch (since on-chain check is skipped)
+    // The chain check is off here (skip_chain_verification: true), so any key
+    // with a valid signature gets the input. The on-chain claim tests above
+    // run with it on.
     let signer_a = PrivateKeySigner::random();
     let auth_a = make_auth(&signer_a, 42).await;
     let resp_a = post_fetch(app.clone(), 42, &auth_a).await;
@@ -765,7 +918,7 @@ async fn test_different_signers_can_fetch_same_input() {
 }
 
 #[tokio::test]
-async fn test_timestamp_at_boundary_is_accepted() {
+async fn test_timestamp_just_inside_window_is_accepted() {
     let state = Arc::new(AppState {
         store: store::InputStore::new(),
         rpc_url: "http://localhost:8545".to_string(),
@@ -777,9 +930,10 @@ async fn test_timestamp_at_boundary_is_accepted() {
     post_upload(app.clone(), 42, b"data".to_vec()).await;
 
     let signer = PrivateKeySigner::random();
-    // Timestamp exactly 299 seconds ago should still be accepted (max is 300)
-    let boundary_ts = current_timestamp() - 299;
-    let auth = make_auth_with_timestamp(&signer, 42, boundary_ts).await;
+    // 299 seconds ago is one second inside the 300 s window. The exact
+    // boundary is not tested: the server reads the clock itself.
+    let inside_ts = current_timestamp() - 299;
+    let auth = make_auth_with_timestamp(&signer, 42, inside_ts).await;
 
     let resp = post_fetch(app.clone(), 42, &auth).await;
     assert_eq!(

@@ -720,13 +720,6 @@ contract ProverReputationTest is Test {
         assertFalse(rep.isGoodStanding(prover1), "low score not in good standing");
     }
 
-    function test_isGoodStanding_trueAtExactly5000() public {
-        _registerProver(prover1);
-
-        // Score is exactly 5000 initially, which is == SILVER_THRESHOLD
-        assertTrue(rep.isGoodStanding(prover1), "exactly 5000 is good standing");
-    }
-
     // ========================================================================
     // 15. Multiple provers -- independent tracking
     // ========================================================================

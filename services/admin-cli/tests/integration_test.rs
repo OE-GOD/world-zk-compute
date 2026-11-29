@@ -110,14 +110,17 @@ fn test_env_var_rpc_url_override() {
             ),
         ],
     );
-    // It should parse args OK but fail at the RPC call level (not arg parsing).
-    // If code != 0 and stderr doesn't mention missing args, the env vars worked.
-    if code != 0 {
-        assert!(
-            !stderr.contains("--rpc-url") && !stderr.contains("--contract"),
-            "env var should replace CLI flags, but got arg error: {stderr}"
-        );
-    }
+    // Nothing listens on 127.0.0.1:19999, so the RPC call fails, and its
+    // error names the URL taken from RPC_URL.
+    assert_ne!(code, 0, "RPC call should fail, got stderr: {stderr}");
+    assert!(
+        !stderr.contains("--rpc-url") && !stderr.contains("--contract"),
+        "env var should replace CLI flags, but got arg error: {stderr}"
+    );
+    assert!(
+        stderr.contains("127.0.0.1:19999"),
+        "error should name the RPC_URL env value, got: {stderr}"
+    );
 }
 
 #[test]
@@ -140,12 +143,15 @@ fn test_cli_flags_override_env_vars() {
         ],
     );
     // Should fail at RPC call to 127.0.0.1:19998, not the env var URL.
-    if code != 0 {
-        assert!(
-            !stderr.contains("--rpc-url") && !stderr.contains("--contract"),
-            "should not fail on arg parsing: {stderr}"
-        );
-    }
+    assert_ne!(code, 0, "RPC call should fail, got stderr: {stderr}");
+    assert!(
+        !stderr.contains("--rpc-url") && !stderr.contains("--contract"),
+        "should not fail on arg parsing: {stderr}"
+    );
+    assert!(
+        stderr.contains("127.0.0.1:19998") && !stderr.contains("should-not-use"),
+        "error should name the --rpc-url value, not RPC_URL, got: {stderr}"
+    );
 }
 
 // ---- Write commands without private key ----

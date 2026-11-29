@@ -31,7 +31,7 @@ import argparse
 import signal
 import sys
 import time
-from typing import List, Optional, Sequence
+from collections.abc import Sequence
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -168,8 +168,9 @@ def _require_globals(
 def _make_verifier(args: argparse.Namespace):
     """Create a TEEVerifier from CLI arguments.
 
-    Imports web3-dependent modules lazily so that ``--help`` works without
-    web3 installed.
+    Without ``--private-key`` the verifier is read-only (``status``,
+    ``is-valid``). Imports web3-dependent modules lazily so that ``--help``
+    works without web3 installed.
     """
     try:
         from worldzk.tee_verifier import TEEVerifier
@@ -182,7 +183,7 @@ def _make_verifier(args: argparse.Namespace):
         sys.exit(1)
     return TEEVerifier(
         rpc_url=args.rpc_url,
-        private_key=args.private_key or "0x" + "00" * 32,
+        private_key=args.private_key or None,
         contract_address=args.contract,
     )
 
@@ -336,7 +337,7 @@ _COMMAND_DISPATCH = {
 }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     """Entry point for the ``worldzk`` CLI."""
     parser = _build_parser()
     args = parser.parse_args(argv)

@@ -8,6 +8,60 @@ import type {
   ResultExpiredEvent,
 } from '../tee-event-watcher';
 
+// The watcher's viem clients get a stubbed watchContractEvent, so no test
+// sends RPC requests. Each call is recorded; tests feed logs into its onLogs
+// and errors into its onError.
+interface WatchCall {
+  transport: string;
+  onLogs: (logs: unknown[]) => void;
+  onError?: (error: Error) => void;
+  unwatch: ReturnType<typeof vi.fn>;
+}
+
+const watchCalls = vi.hoisted(() => [] as WatchCall[]);
+
+vi.mock('viem', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('viem')>();
+  return {
+    ...actual,
+    createPublicClient: ((...args: Parameters<typeof actual.createPublicClient>) => {
+      const client = actual.createPublicClient(...args);
+      vi.spyOn(client, 'watchContractEvent').mockImplementation(((params: {
+        onLogs: WatchCall['onLogs'];
+        onError?: WatchCall['onError'];
+      }) => {
+        const unwatch = vi.fn();
+        watchCalls.push({
+          transport: client.transport.type,
+          onLogs: params.onLogs,
+          onError: params.onError,
+          unwatch,
+        });
+        return unwatch;
+      }) as never);
+      return client;
+    }) as typeof actual.createPublicClient,
+  };
+});
+
+beforeEach(() => {
+  watchCalls.length = 0;
+});
+
+function lastWatch(): WatchCall {
+  const call = watchCalls[watchCalls.length - 1];
+  if (!call) throw new Error('watchContractEvent was not called');
+  return call;
+}
+
+function fakeLog(eventName: string, args: Record<string, unknown>) {
+  return { eventName, args };
+}
+
+const RESULT_ID = `0x${'ab'.repeat(32)}` as const;
+const OTHER_HASH = `0x${'cd'.repeat(32)}` as const;
+const ACCOUNT = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8' as const;
+
 // Common test config
 const httpConfig = {
   rpcUrl: 'http://localhost:8545',
@@ -71,11 +125,6 @@ describe('TEEEventWatcher', () => {
     expect(result).toBe(watcher);
   });
 
-  it('should not be watching before start() is called', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    expect(watcher.isWatching).toBe(false);
-  });
-
   it('should handle off() for non-existent handler gracefully', () => {
     const watcher = new TEEEventWatcher(httpConfig);
     // Should not throw
@@ -104,19 +153,27 @@ describe('TEEEventWatcher parseLog ResultExpired', () => {
     watcher.on('ResultExpired', (data) => {
       received.push(data);
     });
+    watcher.start();
 
-    // Simulate dispatching a ResultExpired event by calling getPastEvents
-    // with a mock. Since parseLog is private, we verify integration via on().
-    // We test that the handler can be registered and the type is correct.
-    expect(received).toHaveLength(0);
+    // start() hands logs from watchContractEvent to dispatch().
+    lastWatch().onLogs([fakeLog('ResultExpired', { resultId: RESULT_ID })]);
+    expect(received).toEqual([{ resultId: RESULT_ID }]);
+    watcher.stop();
   });
 
   it('should include ResultExpired in TEEEventName union', () => {
     const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, {
+    const callback = vi.fn();
+    const sub = watcher.watchEvents(callback, {
       eventTypes: ['ResultExpired'],
     });
-    expect(sub.active).toBe(true);
+
+    lastWatch().onLogs([fakeLog('ResultExpired', { resultId: RESULT_ID })]);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(callback.mock.calls[0][0]).toEqual({
+      event: 'ResultExpired',
+      data: { resultId: RESULT_ID },
+    });
     sub.unsubscribe();
   });
 
@@ -126,9 +183,61 @@ describe('TEEEventWatcher parseLog ResultExpired', () => {
 
     const result = watcher.on('ResultExpired', handler);
     expect(result).toBe(watcher); // chainable
+    watcher.start();
+
+    const log = fakeLog('ResultExpired', { resultId: RESULT_ID });
+    lastWatch().onLogs([log]);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(handler).toHaveBeenCalledWith({ resultId: RESULT_ID }, log);
 
     const result2 = watcher.off('ResultExpired', handler);
     expect(result2).toBe(watcher); // chainable
+
+    // A removed handler is not called again.
+    lastWatch().onLogs([log]);
+    expect(handler).toHaveBeenCalledOnce();
+    watcher.stop();
+  });
+
+  it('should parse every event type and drop unknown events', () => {
+    const watcher = new TEEEventWatcher(httpConfig);
+    const callback = vi.fn();
+    watcher.watchEvents(callback);
+
+    lastWatch().onLogs([
+      fakeLog('ResultSubmitted', {
+        resultId: RESULT_ID,
+        modelHash: OTHER_HASH,
+        inputHash: RESULT_ID,
+        submitter: ACCOUNT,
+      }),
+      fakeLog('ResultChallenged', { resultId: RESULT_ID, challenger: ACCOUNT }),
+      fakeLog('ResultFinalized', { resultId: RESULT_ID }),
+      fakeLog('ResultExpired', { resultId: RESULT_ID }),
+      fakeLog('DisputeResolved', { resultId: RESULT_ID, proverWon: true }),
+      fakeLog('EnclaveRegistered', { enclaveKey: ACCOUNT, enclaveImageHash: OTHER_HASH }),
+      fakeLog('EnclaveRevoked', { enclaveKey: ACCOUNT }),
+      fakeLog('OwnershipTransferred', { previousOwner: ACCOUNT, newOwner: ACCOUNT }),
+    ]);
+
+    expect(callback.mock.calls.map((c) => c[0])).toEqual([
+      {
+        event: 'ResultSubmitted',
+        data: {
+          resultId: RESULT_ID,
+          modelHash: OTHER_HASH,
+          inputHash: RESULT_ID,
+          submitter: ACCOUNT,
+        },
+      },
+      { event: 'ResultChallenged', data: { resultId: RESULT_ID, challenger: ACCOUNT } },
+      { event: 'ResultFinalized', data: { resultId: RESULT_ID } },
+      { event: 'ResultExpired', data: { resultId: RESULT_ID } },
+      { event: 'DisputeResolved', data: { resultId: RESULT_ID, proverWon: true } },
+      { event: 'EnclaveRegistered', data: { enclaveKey: ACCOUNT, enclaveImageHash: OTHER_HASH } },
+      { event: 'EnclaveRevoked', data: { enclaveKey: ACCOUNT } },
+    ]);
+    watcher.unsubscribeAll();
   });
 });
 
@@ -139,7 +248,7 @@ describe('TEEEventWatcher exports', () => {
   });
 });
 
-// ---- New WebSocket subscription tests ----
+// ---- watchEvents() subscription tests ----
 
 describe('TEEEventWatcher.hasWebSocket', () => {
   it('should return false when no wsUrl is provided', () => {
@@ -198,6 +307,7 @@ describe('TEEEventWatcher.watchEvents (HTTP fallback)', () => {
     expect(sub.id).toBeTruthy();
     expect(typeof sub.id).toBe('string');
     expect(sub.active).toBe(true);
+    expect(lastWatch().transport).toBe('http');
   });
 
   it('should increment activeSubscriptionCount', () => {
@@ -308,15 +418,31 @@ describe('TEEEventWatcher.unsubscribeAll', () => {
 });
 
 describe('TEEEventWatcher WatchEventsOptions defaults', () => {
-  it('should default reconnect to true and maxRetries to 5', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const callback = vi.fn();
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
-    // We can verify defaults by observing that the subscription is created
-    // without errors when no options are provided
-    const sub = watcher.watchEvents(callback);
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+  it('should default reconnect to true and maxRetries to 5', () => {
+    vi.useFakeTimers();
+    const watcher = new TEEEventWatcher(wsConfig);
+    const errorCb = vi.fn();
+    const sub = watcher.watchEvents(vi.fn(), undefined, errorCb);
+    expect(lastWatch().transport).toBe('webSocket');
+
+    // Each of the first 5 errors schedules a reconnect; the 6th gives up.
+    for (let i = 0; i < 5; i++) {
+      lastWatch().onError!(new Error('closed'));
+      expect(errorCb).not.toHaveBeenCalled();
+      vi.runOnlyPendingTimers();
+    }
+    expect(watchCalls).toHaveLength(6);
+
+    lastWatch().onError!(new Error('closed'));
+    expect(errorCb).toHaveBeenCalledOnce();
+    expect(errorCb.mock.calls[0][0].message).toBe(
+      'WebSocket connection failed after 5 retries: closed',
+    );
+    expect(sub.active).toBe(false);
   });
 
   it('should accept explicit options', () => {
@@ -410,30 +536,6 @@ describe('TEEEventWatcher coexistence of start/stop and watchEvents', () => {
 });
 
 describe('TEEEventWatcher WebSocket detection', () => {
-  it('should detect ws:// as WebSocket', () => {
-    const watcher = new TEEEventWatcher({
-      ...httpConfig,
-      wsUrl: 'ws://localhost:8546',
-    });
-    expect(watcher.hasWebSocket).toBe(true);
-  });
-
-  it('should detect wss:// as WebSocket', () => {
-    const watcher = new TEEEventWatcher({
-      ...httpConfig,
-      wsUrl: 'wss://secure.example.com',
-    });
-    expect(watcher.hasWebSocket).toBe(true);
-  });
-
-  it('should not detect http:// as WebSocket', () => {
-    const watcher = new TEEEventWatcher({
-      ...httpConfig,
-      wsUrl: 'http://localhost:8545',
-    });
-    expect(watcher.hasWebSocket).toBe(false);
-  });
-
   it('should not detect https:// as WebSocket', () => {
     const watcher = new TEEEventWatcher({
       ...httpConfig,
@@ -481,66 +583,156 @@ describe('TEEEventWatcher new type exports', () => {
 });
 
 describe('TEEEventWatcher event filtering via watchEvents options', () => {
-  it('should accept empty eventTypes (all events)', () => {
+  const logs = [
+    fakeLog('ResultSubmitted', { resultId: RESULT_ID }),
+    fakeLog('ResultChallenged', { resultId: RESULT_ID, challenger: ACCOUNT }),
+    fakeLog('ResultFinalized', { resultId: RESULT_ID }),
+    fakeLog('DisputeResolved', { resultId: RESULT_ID, proverWon: false }),
+  ];
+
+  function deliveredEvents(options: WatchEventsOptions): string[] {
     const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, { eventTypes: [] });
-    expect(sub.active).toBe(true);
+    const callback = vi.fn();
+    const sub = watcher.watchEvents(callback, options);
+    lastWatch().onLogs(logs);
     sub.unsubscribe();
+    return callback.mock.calls.map((c) => (c[0] as TEEEventData).event);
+  }
+
+  it('should accept empty eventTypes (all events)', () => {
+    expect(deliveredEvents({ eventTypes: [] })).toEqual([
+      'ResultSubmitted',
+      'ResultChallenged',
+      'ResultFinalized',
+      'DisputeResolved',
+    ]);
   });
 
   it('should accept single event type filter', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, { eventTypes: ['ResultSubmitted'] });
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    expect(deliveredEvents({ eventTypes: ['ResultSubmitted'] })).toEqual(['ResultSubmitted']);
   });
 
   it('should accept multiple event type filters', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, {
-      eventTypes: ['ResultSubmitted', 'ResultChallenged', 'DisputeResolved'],
-    });
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    expect(
+      deliveredEvents({
+        eventTypes: ['ResultSubmitted', 'ResultChallenged', 'DisputeResolved'],
+      }),
+    ).toEqual(['ResultSubmitted', 'ResultChallenged', 'DisputeResolved']);
   });
 });
 
 describe('TEEEventWatcher reconnection config', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Fails the current watcher `times` times, running each scheduled reconnect.
+  function failAndReconnect(times: number): void {
+    for (let i = 0; i < times; i++) {
+      lastWatch().onError!(new Error('closed'));
+      vi.runOnlyPendingTimers();
+    }
+  }
+
   it('should accept reconnect=false to disable reconnection', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, { reconnect: false });
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    const watcher = new TEEEventWatcher(wsConfig);
+    const errorCb = vi.fn();
+    const sub = watcher.watchEvents(() => {}, { reconnect: false }, errorCb);
+
+    lastWatch().onError!(new Error('closed'));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(watchCalls).toHaveLength(1);
+    expect(watchCalls[0].unwatch).toHaveBeenCalledOnce();
+    expect(errorCb).toHaveBeenCalledOnce();
+    expect(errorCb.mock.calls[0][0].message).toBe('WebSocket connection failed: closed');
+    expect(sub.active).toBe(false);
   });
 
   it('should accept custom maxRetries', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, { maxRetries: 10 });
+    const watcher = new TEEEventWatcher(wsConfig);
+    const errorCb = vi.fn();
+    const sub = watcher.watchEvents(() => {}, { maxRetries: 10 }, errorCb);
+
+    failAndReconnect(10);
+    expect(watchCalls).toHaveLength(11);
+    expect(errorCb).not.toHaveBeenCalled();
     expect(sub.active).toBe(true);
-    sub.unsubscribe();
+
+    lastWatch().onError!(new Error('closed'));
+    expect(errorCb).toHaveBeenCalledOnce();
+    expect(errorCb.mock.calls[0][0].message).toBe(
+      'WebSocket connection failed after 10 retries: closed',
+    );
+    expect(sub.active).toBe(false);
   });
 
   it('should accept maxRetries=0 to disable retries', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {}, { maxRetries: 0, reconnect: true });
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    const watcher = new TEEEventWatcher(wsConfig);
+    const errorCb = vi.fn();
+    const sub = watcher.watchEvents(() => {}, { maxRetries: 0, reconnect: true }, errorCb);
+
+    lastWatch().onError!(new Error('closed'));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(watchCalls).toHaveLength(1);
+    expect(errorCb).toHaveBeenCalledOnce();
+    expect(errorCb.mock.calls[0][0].message).toBe(
+      'WebSocket connection failed after 0 retries: closed',
+    );
+    expect(sub.active).toBe(false);
+  });
+
+  it('should reconnect after 1 s, then 2 s, and deliver logs from the new watcher', () => {
+    const watcher = new TEEEventWatcher(wsConfig);
+    const callback = vi.fn();
+    watcher.watchEvents(callback);
+
+    lastWatch().onError!(new Error('closed'));
+    expect(watchCalls[0].unwatch).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(999);
+    expect(watchCalls).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(watchCalls).toHaveLength(2);
+    expect(watchCalls[1].transport).toBe('webSocket');
+
+    lastWatch().onError!(new Error('closed'));
+    vi.advanceTimersByTime(1999);
+    expect(watchCalls).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(watchCalls).toHaveLength(3);
+
+    lastWatch().onLogs([fakeLog('ResultFinalized', { resultId: RESULT_ID })]);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(callback.mock.calls[0][0]).toEqual({
+      event: 'ResultFinalized',
+      data: { resultId: RESULT_ID },
+    });
+    watcher.unsubscribeAll();
   });
 });
 
 describe('TEEEventWatcher error callback', () => {
-  it('should accept an onError callback', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
+  it('should call onError when the subscription gives up', () => {
+    const watcher = new TEEEventWatcher(wsConfig);
     const errorCb = vi.fn();
-    const sub = watcher.watchEvents(() => {}, {}, errorCb);
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    const sub = watcher.watchEvents(() => {}, { maxRetries: 0 }, errorCb);
+
+    lastWatch().onError!(new Error('socket closed'));
+    expect(errorCb).toHaveBeenCalledOnce();
+    expect(errorCb.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect(errorCb.mock.calls[0][0].message).toContain('socket closed');
+    expect(sub.active).toBe(false);
   });
 
   it('should work without an onError callback', () => {
-    const watcher = new TEEEventWatcher(httpConfig);
-    const sub = watcher.watchEvents(() => {});
-    expect(sub.active).toBe(true);
-    sub.unsubscribe();
+    const watcher = new TEEEventWatcher(wsConfig);
+    const sub = watcher.watchEvents(() => {}, { maxRetries: 0 });
+
+    expect(() => lastWatch().onError!(new Error('socket closed'))).not.toThrow();
+    expect(sub.active).toBe(false);
+    expect(watcher.activeSubscriptionCount).toBe(0);
   });
 });

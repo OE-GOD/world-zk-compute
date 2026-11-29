@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
 import {
   LightGBMConverter,
+  sha256BitLengthWords,
   ModelParseError,
   InputValidationError,
   type TreeNode,
@@ -755,12 +757,11 @@ describe('LightGBMConverter - Input validation', () => {
     expect(() => conv.addSample(zeroId, [1.0, 2.0])).toThrow(/Expected 4 features, got 2/);
   });
 
-  it('should throw on short hex ID', () => {
+  it('should not throw on short hex ID', () => {
     const conv = makeConverter();
-    // A short hex ID is accepted (zero-padded), but we test that 32-byte parsing works
+    // An ID shorter than 32 bytes is zero-padded to 32 bytes, so it is accepted
     const shortId = '0x01' as `0x${string}`;
-    // This should NOT throw -- short hex IDs are zero-padded to 32 bytes
-    conv.addSample(shortId, [1.0, 2.0, 3.0, 4.0]);
+    expect(() => conv.addSample(shortId, [1.0, 2.0, 3.0, 4.0])).not.toThrow();
   });
 
   it('should throw on hex ID longer than 32 bytes', () => {
@@ -845,6 +846,25 @@ describe('LightGBMConverter - Input digest', () => {
     conv2.addSample(zeroId, [1.0, 2.0, 3.0, 4.0]);
 
     expect(conv1.inputDigest()).toBe(conv2.inputDigest());
+  });
+
+  it('matches node:crypto sha256 of the serialized bytes', () => {
+    const converter = LightGBMConverter.fromJSON(JSON.stringify(sampleBinaryModel()));
+    const zeroId = ('0x' + '00'.repeat(32)) as `0x${string}`;
+    // Growing the input moves its length across 64-byte block boundaries.
+    for (let i = 0; i < 6; i++) {
+      converter.addSample(zeroId, [1.0, 2.0, 3.0, 4.0 + i]);
+      const expected = '0x' + createHash('sha256').update(converter.serialize()).digest('hex');
+      expect(converter.inputDigest()).toBe(expected);
+    }
+  });
+
+  it('writes the full 64-bit bit length, including past 512 MiB', () => {
+    expect(sha256BitLengthWords(636132)).toEqual([0, 5089056]);
+    // 2^29 bytes is 2^32 bits: the first length that needs the high word.
+    expect(sha256BitLengthWords(0x20000000)).toEqual([1, 0]);
+    expect(sha256BitLengthWords(0x20000000 + 1)).toEqual([1, 8]);
+    expect(sha256BitLengthWords(0x60000003)).toEqual([3, 24]);
   });
 });
 
@@ -932,4 +952,144 @@ describe('LightGBMConverter - Binary format', () => {
     // Next 4 bytes: num_trees = 2
     expect(view.getUint32(16, true)).toBe(2);
   });
+
+  interface WireNode {
+    isLeaf: number;
+    featureIdx: number;
+    threshold: number;
+    leftChild: number;
+    rightChild: number;
+    value: number;
+  }
+
+  // Reads serialize() output the way the xgboost-inference guest reads its
+  // input: u32 LE words, f64 as two words (low, high), Vec as length + items.
+  function decodeTrees(bytes: Uint8Array): WireNode[][] {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+    const u32 = () => {
+      const v = view.getUint32(off, true);
+      off += 4;
+      return v;
+    };
+    const f64 = () => {
+      const v = view.getFloat64(off, true);
+      off += 8;
+      return v;
+    };
+
+    u32(); // num_features
+    u32(); // num_classes
+    f64(); // base_score
+    const trees: WireNode[][] = [];
+    const numTrees = u32();
+    for (let t = 0; t < numTrees; t++) {
+      const nodes: WireNode[] = [];
+      const numNodes = u32();
+      for (let n = 0; n < numNodes; n++) {
+        nodes.push({
+          isLeaf: u32(),
+          featureIdx: u32(),
+          threshold: f64(),
+          leftChild: u32(),
+          rightChild: u32(),
+          value: f64(),
+        });
+      }
+      trees.push(nodes);
+    }
+
+    // samples: id as 32 words, then Vec<f64> features; then threshold
+    const numSamples = u32();
+    for (let i = 0; i < numSamples; i++) {
+      off += 32 * 4;
+      const numFeatures = u32();
+      off += numFeatures * 8;
+    }
+    f64();
+    expect(off).toBe(bytes.length);
+    return trees;
+  }
+
+  // The guest's traversal rule: feature < threshold goes to left_child.
+  // Returns the index of the leaf reached.
+  function walkWire(nodes: WireNode[], features: number[]): number {
+    let idx = 0;
+    while (nodes[idx].isLeaf !== 1) {
+      const node = nodes[idx];
+      idx = features[node.featureIdx] < node.threshold ? node.leftChild : node.rightChild;
+    }
+    return idx;
+  }
+
+  // Walks a dump_model() tree_structure from the JSON itself.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function walkJson(node: any, features: number[]): number {
+    while (!('leaf_value' in node)) {
+      node = features[node.split_feature] <= node.threshold ? node.left_child : node.right_child;
+    }
+    return node.leaf_value;
+  }
+
+  // Every (split_feature, threshold) pair in a tree_structure.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function jsonSplits(node: any): Array<[number, number]> {
+    if ('leaf_value' in node) return [];
+    return [
+      [node.split_feature, node.threshold],
+      ...jsonSplits(node.left_child),
+      ...jsonSplits(node.right_child),
+    ];
+  }
+
+  // No input equals a split threshold, so the < and <= rules agree here.
+  const cases: Array<{ name: string; model: () => object; inputs: number[][] }> = [
+    {
+      name: 'binary',
+      model: sampleBinaryModel,
+      inputs: [
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 4.0, 1.0, 0.0],
+        [2.0, 4.0, 1.0, 0.0],
+      ],
+    },
+    {
+      name: 'deep',
+      model: sampleDeepTreeModel,
+      inputs: [
+        [0.0, 0.0, 0.0],
+        [0.0, 2.5, 0.0],
+        [0.0, 2.5, 2.0],
+        [6.0, 2.5, 0.0],
+        [6.0, 4.0, 0.0],
+      ],
+    },
+  ];
+
+  for (const { name, model, inputs } of cases) {
+    it(`serialized tree nodes reach the leaves the model JSON gives (${name} model)`, () => {
+      const json = model() as { tree_info: Array<{ tree_structure: object }> };
+      const splits = json.tree_info.flatMap((t) => jsonSplits(t.tree_structure));
+      for (const features of inputs) {
+        for (const [feature, threshold] of splits) expect(features[feature]).not.toBe(threshold);
+      }
+
+      const converter = LightGBMConverter.fromJSON(JSON.stringify(json));
+      converter.addSample(('0x' + '00'.repeat(32)) as `0x${string}`, inputs[0]);
+      const trees = decodeTrees(converter.serialize());
+      expect(trees).toHaveLength(json.tree_info.length);
+
+      trees.forEach((nodes, t) => {
+        const reached = new Set<number>();
+        for (const features of inputs) {
+          const leaf = walkWire(nodes, features);
+          reached.add(leaf);
+          expect(nodes[leaf].value).toBe(walkJson(json.tree_info[t].tree_structure, features));
+        }
+        // The inputs reach every leaf, so every left and right child is followed.
+        const leaves = nodes.flatMap((n, i) => (n.isLeaf === 1 ? [i] : []));
+        expect([...reached].sort((a, b) => a - b)).toEqual(leaves);
+      });
+    });
+  }
 });

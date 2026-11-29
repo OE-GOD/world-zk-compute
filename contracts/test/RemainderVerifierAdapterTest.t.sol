@@ -9,19 +9,12 @@ import "../src/remainder/RemainderVerifier.sol";
 // MOCK CONTRACTS
 // ============================================================================
 
-/// @dev Mock RemainderVerifier that records calls and can be configured to pass or fail.
+/// @dev Mock RemainderVerifier that can be configured to pass or fail. It records nothing;
+///      tests check its arguments with vm.expectCall.
 ///      Inherits from the real RemainderVerifier so that the adapter's type-cast works,
 ///      but overrides verifyOrRevert to avoid needing real GKR/Hyrax infrastructure.
 contract MockRemainderVerifier is RemainderVerifier {
     bool public shouldRevert;
-    string public revertReason;
-
-    // Track last call parameters for assertions
-    bytes public lastProof;
-    bytes32 public lastCircuitHash;
-    bytes public lastPublicInputs;
-    bytes public lastGensData;
-    uint256 public callCount;
 
     constructor() {}
 
@@ -32,10 +25,8 @@ contract MockRemainderVerifier is RemainderVerifier {
         bytes calldata publicInputs,
         bytes calldata gensData
     ) external view override {
-        // We cannot write to storage in a view function, so we use a workaround:
-        // The test will use vm.expectCall to verify the correct arguments are passed.
+        // A view function cannot write storage; tests use vm.expectCall to check the arguments.
         if (shouldRevert) {
-            // Use assembly to revert with the stored reason
             revert("MockRemainderVerifier: verification failed");
         }
         // Silence unused variable warnings

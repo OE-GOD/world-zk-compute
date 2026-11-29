@@ -29,12 +29,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 from web3 import Web3
 from web3.contract import Contract
+
+logger = logging.getLogger(__name__)
 
 TEE_ML_VERIFIER_ABI: list[dict[str, Any]] = [
     {
@@ -322,12 +322,15 @@ class TEEVerifier:
 
     Provides methods for enclave management, result submission,
     challenging, dispute resolution, and finalization.
+
+    With ``private_key=None`` only the read methods work; the write methods
+    raise ``RuntimeError``.
     """
 
     def __init__(
         self,
         rpc_url: str,
-        private_key: str,
+        private_key: str | None,
         contract_address: str,
         gas_limit: int = 500_000,
     ):
@@ -335,12 +338,15 @@ class TEEVerifier:
 
         Args:
             rpc_url: JSON-RPC endpoint URL.
-            private_key: Hex-encoded private key for signing transactions.
+            private_key: Hex-encoded private key for signing transactions,
+                         or None for read-only use.
             contract_address: Deployed TEEMLVerifier contract address.
             gas_limit: Maximum gas per transaction (default 500000).
         """
         self._w3 = Web3(Web3.HTTPProvider(rpc_url))
-        self._account: LocalAccount = Account.from_key(private_key)
+        self._account: LocalAccount | None = None
+        if private_key is not None:
+            self._account = Account.from_key(private_key)
         self._contract: Contract = self._w3.eth.contract(
             address=Web3.to_checksum_address(contract_address),
             abi=TEE_ML_VERIFIER_ABI,
@@ -353,8 +359,10 @@ class TEEVerifier:
         return self._contract.address
 
     @property
-    def account_address(self) -> str:
-        """The signer's address."""
+    def account_address(self) -> str | None:
+        """The signer's address, or None if read-only."""
+        if self._account is None:
+            return None
         return self._account.address
 
     def register_enclave(self, enclave_key: str, image_hash: bytes | str) -> str:
@@ -546,6 +554,11 @@ class TEEVerifier:
 
     def _send_tx(self, fn: Any, value: int = 0) -> Any:
         """Build, sign, and send a transaction."""
+        if self._account is None:
+            raise RuntimeError(
+                "Cannot send transactions without a private key. "
+                "Pass private_key to the constructor."
+            )
         tx = fn.build_transaction({
             "from": self._account.address,
             "nonce": self._w3.eth.get_transaction_count(self._account.address),

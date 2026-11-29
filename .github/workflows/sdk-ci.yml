@@ -8,10 +8,12 @@ on:
     paths:
       - 'sdk/typescript/**'
       - 'sdk/python/**'
+      - 'contracts/src/**'
   pull_request:
     paths:
       - 'sdk/typescript/**'
       - 'sdk/python/**'
+      - 'contracts/src/**'
   workflow_dispatch:
 
 jobs:
@@ -55,6 +57,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -71,6 +75,12 @@ jobs:
         run: |
           cd sdk/python
           ruff check .
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Build contract artifacts (read by tests/test_abi_matches_artifacts.py)
+        run: cd contracts && forge build --skip test --skip script
 
       - name: Run tests
         run: cd sdk/python && python -m pytest tests/ -v --ignore=tests/test_anvil_integration.py --ignore=tests/test_sepolia_integration.py

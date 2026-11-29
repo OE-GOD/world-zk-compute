@@ -140,9 +140,11 @@ contract IntegrationFixtureBase is Test, DeployRemainderVerifierHelper {
 
 // ========================================================================
 // TEST 1: ExecutionEngine + ProgramRegistry + Mock Verifier Pipeline
+// The program's verifier is MockDAGVerifierAdapter, which accepts any seal
+// starting with "REM1"; no proof is checked.
 // ========================================================================
 
-contract IntegrationE2E_EnginePipelineTest is IntegrationFixtureBase {
+contract IntegrationE2E_EnginePipelineTest is Test {
     MockRiscZeroVerifier mockRiscVerifier;
     ProgramRegistry registry;
     ExecutionEngine engine;
@@ -176,9 +178,6 @@ contract IntegrationE2E_EnginePipelineTest is IntegrationFixtureBase {
             address(mockAdapter),
             "remainder-mock"
         );
-
-        // Deploy real DAG verifier for the direct DAG test
-        _deployAndRegisterDAGCircuit();
 
         // Fund accounts
         vm.deal(requester, 10 ether);
@@ -284,8 +283,19 @@ contract IntegrationE2E_EnginePipelineTest is IntegrationFixtureBase {
         assertEq(callback.lastImageId(), programImageId, "callback got correct imageId");
         assertEq(callback.lastJournal(), journal, "callback got correct journal");
     }
+}
 
-    /// @notice Real DAG proof verification directly on RemainderVerifier (254M gas)
+// ========================================================================
+// TEST 1b: DAG fixture proof checked by RemainderVerifier directly
+// (not through ExecutionEngine)
+// ========================================================================
+
+contract IntegrationE2E_DAGDirectTest is IntegrationFixtureBase {
+    function setUp() public {
+        _deployAndRegisterDAGCircuit();
+    }
+
+    /// @notice Fixture DAG proof passes RemainderVerifier.verifyDAGProof (about 203M gas)
     function test_dag_proof_verifies_directly() public {
         bool valid = remainderVerifier.verifyDAGProof(proofHex, circuitHash, publicInputsHex, gensHex);
         assertTrue(valid, "real DAG proof should verify");
@@ -293,7 +303,9 @@ contract IntegrationE2E_EnginePipelineTest is IntegrationFixtureBase {
 }
 
 // ========================================================================
-// TEST 2: TEE Happy Path + ZK Dispute
+// TEST 2: TEE Happy Path + Dispute
+// The dispute verifier is MockRemainderForTEE, which returns a preset bool;
+// resolveDispute gets empty proof bytes and no proof is checked.
 // ========================================================================
 
 contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
@@ -369,7 +381,7 @@ contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
         assertEq(address(this).balance, balBefore, "prover stake should be returned");
     }
 
-    /// @notice Dispute path: submit → challenge → ZK valid → prover wins
+    /// @notice Dispute path: submit → challenge → mock verifier returns true → prover wins
     function test_tee_dispute_prover_wins() public {
         bytes32 resultId = _submitDefault();
 
@@ -382,7 +394,7 @@ contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
         ITEEMLVerifier.MLResult memory r = teeVerifier.getResult(resultId);
         assertTrue(r.challenged);
 
-        // Resolve: ZK proof is valid → prover wins
+        // Resolve: mock verifier returns true → prover wins
         mockVerifier.setResult(true);
         uint256 submitterBalBefore = address(this).balance;
         teeVerifier.resolveDispute(resultId, hex"", bytes32(0), hex"", hex"");
@@ -392,7 +404,7 @@ contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
         assertEq(address(this).balance, submitterBalBefore + PROVER_STAKE + CHALLENGE_BOND);
     }
 
-    /// @notice Dispute path: submit → challenge → ZK invalid → challenger wins
+    /// @notice Dispute path: submit → challenge → mock verifier returns false → challenger wins
     function test_tee_dispute_challenger_wins() public {
         bytes32 resultId = _submitDefault();
 
@@ -401,7 +413,7 @@ contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(challenger);
         teeVerifier.challenge{value: CHALLENGE_BOND}(resultId);
 
-        // Resolve: ZK proof is invalid → challenger wins
+        // Resolve: mock verifier returns false → challenger wins
         mockVerifier.setResult(false);
         uint256 challengerBalBefore = challenger.balance;
         teeVerifier.resolveDispute(resultId, hex"", bytes32(0), hex"", hex"");
@@ -433,7 +445,7 @@ contract IntegrationE2E_TEEDisputeTest is Test, DeployTEEMLVerifierHelper {
 }
 
 // ========================================================================
-// TEST 3: ProverRegistry Lifecycle
+// TEST 3: ProverRegistry Lifecycle (standalone; ExecutionEngine does not call it)
 // ========================================================================
 
 contract IntegrationE2E_ProverRegistryTest is Test {

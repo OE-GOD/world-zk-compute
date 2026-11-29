@@ -11,6 +11,10 @@ import (
 	"github.com/consensys/gnark/test"
 )
 
+// ProverSucceeded and ProverFailed run gnark's test engine and constraint
+// solver under plain go test. Groth16 setup, prove and verify run only with
+// go test -tags=prover_checks.
+
 // smallDAGConfig returns a minimal DAG config for testing:
 // 3 compute layers, 2 input groups, 1 public claim.
 // Layer 0: 2 claims (from output challenges), nv=2, degree=2
@@ -74,7 +78,7 @@ func TestDAGCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("DAG Groth16 proof verified successfully")
+	t.Log("DAG valid witness accepted")
 }
 
 func TestDAGCircuitRejectsInvalidRlcBeta(t *testing.T) {

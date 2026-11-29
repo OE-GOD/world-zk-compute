@@ -36,6 +36,28 @@ contract MockStylusVerifierReverts {
     }
 }
 
+/// @notice Mock Stylus verifier that reverts with hashes of the four arguments it received
+contract MockStylusVerifierEcho {
+    error Received(
+        bytes32 proofHash,
+        bytes32 publicInputsHash,
+        bytes32 gensHash,
+        bytes32 circuitDescHash,
+        uint256 circuitDescLength
+    );
+
+    function verifyDagProof(
+        bytes calldata proof,
+        bytes calldata publicInputs,
+        bytes calldata gensData,
+        bytes calldata circuitDesc
+    ) external pure returns (bool) {
+        revert Received(
+            keccak256(proof), keccak256(publicInputs), keccak256(gensData), keccak256(circuitDesc), circuitDesc.length
+        );
+    }
+}
+
 contract StylusAdapterTest is Test, DeployRemainderVerifierHelper {
     RemainderVerifier verifier;
     MockStylusVerifier mockStylus;
@@ -221,5 +243,105 @@ contract StylusAdapterTest is Test, DeployRemainderVerifierHelper {
 
         verifier.setDAGStylusVerifier(circuitHash, address(mockStylusFalse));
         assertEq(verifier.dagCircuitStylusVerifiers(circuitHash), address(mockStylusFalse));
+    }
+
+    /// @notice The Stylus call carries proof, publicInputs, gensData and the flat
+    ///         circuit description, in that order
+    function test_verify_dag_proof_stylus_sends_exact_calldata() public {
+        verifier.setDAGStylusVerifier(circuitHash, address(mockStylus));
+
+        // forge-lint: disable-next-line(unsafe-typecast)
+        bytes memory proof = abi.encodePacked(bytes4("REM1"), bytes32(uint256(1)));
+        bytes memory publicInputs = abi.encodePacked(uint256(42));
+        bytes memory gensData = abi.encodePacked(uint256(7), uint256(8));
+
+        bytes memory circuitDesc = _setUpFlatCircuitDesc();
+
+        vm.expectCall(
+            address(mockStylus),
+            abi.encodeWithSelector(
+                MockStylusVerifier.verifyDagProof.selector, proof, publicInputs, gensData, circuitDesc
+            )
+        );
+        assertTrue(verifier.verifyDAGProofStylus(proof, circuitHash, publicInputs, gensData));
+    }
+
+    /// @notice For the phase1a fixture, the flat circuit description sent to Stylus
+    ///         equals the bytes the Rust side encodes for the same circuit
+    function test_verify_dag_proof_stylus_fixture_desc_matches_rust() public {
+        string memory json = vm.readFile("test/fixtures/phase1a_dag_fixture.json");
+        bytes memory proof = vm.parseJsonBytes(json, ".proof_hex");
+        bytes memory gensData = vm.parseJsonBytes(json, ".gens_hex");
+        bytes memory publicInputs = vm.parseJsonBytes(json, ".public_inputs_hex");
+        bytes32 fixtureHash = vm.parseJsonBytes32(json, ".circuit_hash_raw");
+
+        verifier.registerDAGCircuit(fixtureHash, abi.encode(_fixtureDesc(json)), "xgboost-stylus", keccak256(gensData));
+        MockStylusVerifierEcho echo = new MockStylusVerifierEcho();
+        verifier.setDAGStylusVerifier(fixtureHash, address(echo));
+
+        // keccak256 and length of encode_circuit_desc_from_json(dag_circuit_description)
+        // from contracts/stylus/gkr-verifier/src/test_utils.rs, run on this fixture.
+        bytes32 rustDescHash = 0xf1e1926c67f38695d23c56354be2d39165347455061f1bcf98f39f575094e21d;
+        uint256 rustDescLength = 52384;
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                MockStylusVerifierEcho.Received.selector,
+                keccak256(proof),
+                keccak256(publicInputs),
+                keccak256(gensData),
+                rustDescHash,
+                rustDescLength
+            )
+        );
+        verifier.verifyDAGProofStylus(proof, fixtureHash, publicInputs, gensData);
+    }
+
+    /// Flat encoding of the setUp circuit: numComputeLayers, numInputLayers,
+    /// then each array as count followed by its elements.
+    function _setUpFlatCircuitDesc() internal pure returns (bytes memory) {
+        bytes memory head = bytes.concat(
+            abi.encode(uint256(2), uint256(1)), // numComputeLayers, numInputLayers
+            abi.encode(uint256(2), uint256(0), uint256(0)), // layerTypes
+            abi.encode(uint256(2), uint256(3), uint256(3)), // numSumcheckRounds
+            abi.encode(uint256(3), uint256(0), uint256(1), uint256(2)), // atomOffsets
+            abi.encode(uint256(2), uint256(1), uint256(2)), // atomTargetLayers
+            abi.encode(uint256(2), uint256(0), uint256(0)) // atomCommitIdxs
+        );
+        return bytes.concat(
+            head,
+            abi.encode(uint256(3), uint256(0), uint256(0), uint256(0)), // ptOffsets
+            abi.encode(uint256(0)), // ptData
+            abi.encode(uint256(1), uint256(1)), // inputIsCommitted
+            abi.encode(uint256(3), uint256(0), uint256(0), uint256(0)), // oracleProductOffsets
+            abi.encode(uint256(0)), // oracleResultIdxs
+            abi.encode(uint256(0)) // oracleExprCoeffs
+        );
+    }
+
+    function _fixtureDesc(string memory json) internal pure returns (GKRDAGVerifier.DAGCircuitDescription memory desc) {
+        string memory p = ".dag_circuit_description";
+        desc.numComputeLayers = vm.parseJsonUint(json, string.concat(p, ".numComputeLayers"));
+        desc.numInputLayers = vm.parseJsonUint(json, string.concat(p, ".numInputLayers"));
+        uint256[] memory layerTypes = vm.parseJsonUintArray(json, string.concat(p, ".layerTypes"));
+        desc.layerTypes = new uint8[](layerTypes.length);
+        for (uint256 i = 0; i < layerTypes.length; i++) {
+            // forge-lint: disable-next-line(unsafe-typecast)
+            desc.layerTypes[i] = uint8(layerTypes[i]);
+        }
+        desc.numSumcheckRounds = vm.parseJsonUintArray(json, string.concat(p, ".numSumcheckRounds"));
+        desc.atomOffsets = vm.parseJsonUintArray(json, string.concat(p, ".atomOffsets"));
+        desc.atomTargetLayers = vm.parseJsonUintArray(json, string.concat(p, ".atomTargetLayers"));
+        desc.atomCommitIdxs = vm.parseJsonUintArray(json, string.concat(p, ".atomCommitIdxs"));
+        desc.ptOffsets = vm.parseJsonUintArray(json, string.concat(p, ".ptOffsets"));
+        desc.ptData = vm.parseJsonUintArray(json, string.concat(p, ".ptData"));
+        desc.inputIsCommitted = abi.decode(vm.parseJson(json, string.concat(p, ".inputIsCommitted")), (bool[]));
+        desc.oracleProductOffsets = vm.parseJsonUintArray(json, string.concat(p, ".oracleProductOffsets"));
+        desc.oracleResultIdxs = vm.parseJsonUintArray(json, string.concat(p, ".oracleResultIdxs"));
+        bytes32[] memory coeffs = abi.decode(vm.parseJson(json, string.concat(p, ".oracleExprCoeffs")), (bytes32[]));
+        desc.oracleExprCoeffs = new uint256[](coeffs.length);
+        for (uint256 i = 0; i < coeffs.length; i++) {
+            desc.oracleExprCoeffs[i] = uint256(coeffs[i]);
+        }
     }
 }

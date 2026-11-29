@@ -1,14 +1,52 @@
-"""Tests for the worldzk CLI argument parsing.
+"""Tests for the worldzk CLI.
 
-These tests validate that the argparse-based CLI correctly parses all
-subcommands and their options.  They do NOT call any on-chain functions.
+These tests check that the argparse-based CLI parses all subcommands and
+their options, and that main() calls the right verifier method with the
+parsed arguments. The verifier is mocked, so no RPC call is made.
 """
 
 import argparse
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from worldzk import cli
 from worldzk.cli import _build_parser, main
+from worldzk.tee_verifier import MLResult, TEEVerifier
+
+RPC_URL = "http://localhost:8545"
+CONTRACT = "0x" + "11" * 20
+PRIVATE_KEY = "0x" + "aa" * 32
+RESULT_ID = "0x" + "ab" * 32
+READ_GLOBALS = ["--rpc-url", RPC_URL, "--contract", CONTRACT]
+WRITE_GLOBALS = ["--rpc-url", RPC_URL, "--private-key", PRIVATE_KEY, "--contract", CONTRACT]
+
+
+def _ml_result() -> MLResult:
+    return MLResult(
+        enclave="0x" + "ee" * 20,
+        submitter="0x" + "55" * 20,
+        model_hash=b"\x01" * 32,
+        input_hash=b"\x02" * 32,
+        result_hash=b"\x03" * 32,
+        result=b"\xbe\xef",
+        submitted_at=100,
+        challenge_deadline=200,
+        dispute_deadline=300,
+        challenge_bond=7,
+        prover_stake_amount=8,
+        finalized=False,
+        challenged=True,
+        challenger="0x" + "66" * 20,
+    )
+
+
+def _main_without_exit(argv: list[str]) -> None:
+    """Run main() and fail the test if it calls sys.exit."""
+    try:
+        main(argv)
+    except SystemExit as exc:
+        pytest.fail(f"main({argv}) exited with code {exc.code}")
 
 
 class TestBuildParser:
@@ -283,8 +321,8 @@ class TestNoCommand:
         assert exc_info.value.code == 0
 
 
-class TestMainDispatch:
-    """Test that main() dispatches to the correct handler."""
+class TestRequireGlobals:
+    """Test that commands exit 1 when a required global option is missing."""
 
     def test_submit_result_requires_globals(self):
         """submit-result without --rpc-url should fail."""
@@ -332,29 +370,128 @@ class TestMainDispatch:
             ])
         assert exc_info.value.code == 1
 
-    def test_is_valid_no_private_key_needed(self):
-        """is-valid should not require --private-key (it is a view call).
 
-        It will still fail later when trying to connect, but the
-        _require_globals check should pass with just --rpc-url and --contract.
-        We verify it does NOT exit(1) from _require_globals by checking that
-        the error (if any) is NOT code 1 from our validation.
-        """
-        # This will attempt to create a web3 connection and fail, but that
-        # is fine -- we just want to confirm _require_globals passed.
-        # If web3 is not installed, it exits with code 1 from the import check.
-        # If web3 IS installed, it will try to connect and may raise.
-        # Either way, it should not fail from _require_globals.
-        try:
-            main([
-                "--rpc-url", "http://localhost:8545",
-                "--contract", "0x" + "11" * 20,
-                "is-valid",
-                "--result-id", "0x" + "ab" * 32,
+class TestMainDispatch:
+    """Test which verifier method main() calls for each command, and with what."""
+
+    @pytest.fixture
+    def verifier(self):
+        """Replace cli._make_verifier with a mock and return the mock verifier."""
+        mock_verifier = MagicMock()
+        with patch.object(cli, "_make_verifier", return_value=mock_verifier) as make:
+            yield mock_verifier
+            make.assert_called_once()
+
+    def test_submit_result(self, verifier, capsys):
+        verifier.submit_result.return_value = "0x" + "cd" * 32
+        _main_without_exit(WRITE_GLOBALS + [
+            "submit-result",
+            "--model-hash", "0x" + "aa" * 32,
+            "--input-hash", "0x" + "bb" * 32,
+            "--result", "0xbeef",
+            "--attestation", "0x01",
+            "--stake", "123",
+        ])
+        assert verifier.method_calls == [
+            call.submit_result(
+                model_hash="0x" + "aa" * 32,
+                input_hash="0x" + "bb" * 32,
+                result="0xbeef",
+                attestation="0x01",
+                stake_wei=123,
+            )
+        ]
+        assert capsys.readouterr().out == f"Result ID: {'0x' + 'cd' * 32}\n"
+
+    def test_challenge(self, verifier, capsys):
+        verifier.challenge.return_value = "0xc1"
+        _main_without_exit(WRITE_GLOBALS + [
+            "challenge", "--result-id", RESULT_ID, "--bond", "456",
+        ])
+        assert verifier.method_calls == [call.challenge(result_id=RESULT_ID, bond_wei=456)]
+        assert capsys.readouterr().out == "Challenge tx: 0xc1\n"
+
+    def test_finalize(self, verifier, capsys):
+        verifier.finalize.return_value = "0xf1"
+        _main_without_exit(WRITE_GLOBALS + ["finalize", "--result-id", RESULT_ID])
+        assert verifier.method_calls == [call.finalize(result_id=RESULT_ID)]
+        assert capsys.readouterr().out == "Finalize tx: 0xf1\n"
+
+    def test_status(self, verifier, capsys):
+        verifier.get_result.return_value = _ml_result()
+        _main_without_exit(READ_GLOBALS + ["status", "--result-id", RESULT_ID])
+        assert verifier.method_calls == [call.get_result(result_id=RESULT_ID)]
+        out = capsys.readouterr().out
+        assert f"Submitter:          {'0x' + '55' * 20}\n" in out
+        assert "Result:             0xbeef\n" in out
+        assert "Challenged:         True\n" in out
+
+    def test_is_valid(self, verifier, capsys):
+        verifier.is_result_valid.return_value = False
+        _main_without_exit(READ_GLOBALS + ["is-valid", "--result-id", RESULT_ID])
+        assert verifier.method_calls == [call.is_result_valid(result_id=RESULT_ID)]
+        assert capsys.readouterr().out == "false\n"
+
+    def test_watch(self, capsys):
+        """watch polls from --from-block, then from the returned next block."""
+        watcher = MagicMock()
+        watcher.poll_events.side_effect = [([], 15), ([], 16)]
+        with patch.object(cli, "_make_watcher", return_value=watcher), \
+                patch.object(cli, "_make_verifier") as make_verifier, \
+                patch.object(cli.signal, "signal") as mock_signal, \
+                patch.object(cli.time, "sleep") as mock_sleep:
+            mock_sleep.side_effect = _stop_on_second_sleep(mock_signal)
+            _main_without_exit(READ_GLOBALS + [
+                "watch", "--from-block", "12", "--interval", "0.5",
             ])
-        except (SystemExit, Exception):
-            # Expected -- either web3 not installed or connection refused
-            pass
+        make_verifier.assert_not_called()
+        assert watcher.poll_events.call_args_list == [
+            call(from_block=12, to_block="latest"),
+            call(from_block=15, to_block="latest"),
+        ]
+        assert mock_sleep.call_args_list == [call(0.5), call(0.5)]
+        assert "Watching events from block 12 (interval=0.5s)" in capsys.readouterr().out
+
+
+def _stop_on_second_sleep(mock_signal: MagicMock):
+    """time.sleep stand-in: on its second call, run the SIGINT handler main() installed."""
+    calls = []
+
+    def sleep(_seconds):
+        calls.append(_seconds)
+        if len(calls) == 2:
+            handler = mock_signal.call_args_list[0].args[1]
+            handler(None, None)
+
+    return sleep
+
+
+class TestReadOnlyWithoutPrivateKey:
+    """status and is-valid work without --private-key, as the CLI docstring shows.
+
+    The real _make_verifier and TEEVerifier constructor run; only the read
+    method is patched, so no RPC call is made.
+    """
+
+    def test_is_valid(self, capsys):
+        with patch.object(
+            TEEVerifier, "is_result_valid", autospec=True, return_value=True
+        ) as is_valid:
+            _main_without_exit(READ_GLOBALS + ["is-valid", "--result-id", RESULT_ID])
+        is_valid.assert_called_once()
+        assert is_valid.call_args.kwargs == {"result_id": RESULT_ID}
+        assert is_valid.call_args.args[0].account_address is None
+        assert capsys.readouterr().out == "true\n"
+
+    def test_status(self, capsys):
+        with patch.object(
+            TEEVerifier, "get_result", autospec=True, return_value=_ml_result()
+        ) as get_result:
+            _main_without_exit(READ_GLOBALS + ["status", "--result-id", RESULT_ID])
+        get_result.assert_called_once()
+        assert get_result.call_args.kwargs == {"result_id": RESULT_ID}
+        assert get_result.call_args.args[0].account_address is None
+        assert "Finalized:          False\n" in capsys.readouterr().out
 
 
 class TestCommandNames:

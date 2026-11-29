@@ -3,13 +3,16 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "../src/tee/TEEMLVerifier.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {DeployTEEMLVerifierHelper} from "./helpers/DeployTEEMLVerifier.sol";
 
-/// @dev Malicious contract that attempts reentrancy on finalize
+/// @dev Malicious contract that re-enters finalize on a second result id when it is paid
 contract ReentrantFinalizer {
     TEEMLVerifier public target;
     bytes32 public targetResultId;
     uint256 public attackCount;
+    bytes public lastRevertData;
 
     constructor(address payable _target) {
         target = TEEMLVerifier(_target);
@@ -19,24 +22,28 @@ contract ReentrantFinalizer {
         targetResultId = _resultId;
     }
 
-    function attack() external {
-        target.finalize(targetResultId);
+    function attack(bytes32 resultId) external {
+        target.finalize(resultId);
     }
 
     receive() external payable {
         attackCount++;
-        if (attackCount < 3) {
-            // Attempt re-entry on finalize
-            try target.finalize(targetResultId) {} catch {}
+        if (attackCount == 1) {
+            // Re-enter finalize on the second result; record the revert data
+            try target.finalize(targetResultId) {}
+            catch (bytes memory reason) {
+                lastRevertData = reason;
+            }
         }
     }
 }
 
-/// @dev Malicious contract that attempts reentrancy on dispute resolution
+/// @dev Malicious challenger that re-enters resolveDisputeByTimeout on a second result id when it is paid
 contract ReentrantChallenger {
     TEEMLVerifier public target;
     bytes32 public targetResultId;
     uint256 public attackCount;
+    bytes public lastRevertData;
 
     constructor(address payable _target) {
         target = TEEMLVerifier(_target);
@@ -52,35 +59,12 @@ contract ReentrantChallenger {
 
     receive() external payable {
         attackCount++;
-        if (attackCount < 3) {
-            // Attempt re-entry on resolveDisputeByTimeout
-            try target.resolveDisputeByTimeout(targetResultId) {} catch {}
-        }
-    }
-}
-
-/// @dev Malicious contract that attempts reentrancy on extendDisputeWindow
-contract ReentrantExtender {
-    TEEMLVerifier public target;
-    bytes32 public targetResultId;
-    uint256 public attackCount;
-
-    constructor(address payable _target) {
-        target = TEEMLVerifier(_target);
-    }
-
-    function setTarget(bytes32 _resultId) external {
-        targetResultId = _resultId;
-    }
-
-    function attackExtend() external {
-        target.extendDisputeWindow(targetResultId);
-    }
-
-    receive() external payable {
-        attackCount++;
-        if (attackCount < 3) {
-            try target.extendDisputeWindow(targetResultId) {} catch {}
+        if (attackCount == 1) {
+            // Re-enter resolveDisputeByTimeout on the second result; record the revert data
+            try target.resolveDisputeByTimeout(targetResultId) {}
+            catch (bytes memory reason) {
+                lastRevertData = reason;
+            }
         }
     }
 }
@@ -88,8 +72,7 @@ contract ReentrantExtender {
 /// @dev Contract that rejects ETH transfers
 contract ETHRejecter {
     // No receive or fallback — will cause ETH transfers to revert
-
-    }
+}
 
 /// @title TEEMLVerifierSecurityTest
 /// @notice Security-focused tests: reentrancy, timing attacks, edge cases, griefing
@@ -154,75 +137,62 @@ contract TEEMLVerifierSecurityTest is Test, DeployTEEMLVerifierHelper {
         ReentrantFinalizer attacker = new ReentrantFinalizer(payable(address(verifier)));
         vm.deal(address(attacker), 10 ether);
 
-        // Submit result from attacker contract (so stake returns to it)
-        bytes memory result = "malicious-result";
-        bytes32 resultHash = keccak256(result);
-        bytes32 digest = _buildDigest(modelHash, inputHash, resultHash);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(enclavePrivateKey, digest);
-        bytes memory attestation = abi.encodePacked(r, s, v);
+        // Submit two results from the attacker contract (so stakes return to it)
+        bytes32 resultId = _submitResult(address(attacker), "malicious-result");
+        vm.roll(block.number + 1);
+        bytes32 resultId2 = _submitResult(address(attacker), "malicious-result");
 
-        vm.prank(address(attacker));
-        bytes32 resultId = verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, result, attestation);
-
-        attacker.setTarget(resultId);
+        // On payout for the first result, the attacker re-enters finalize on the second
+        attacker.setTarget(resultId2);
 
         // Fast forward past challenge window
         vm.warp(block.timestamp + 1 hours + 1);
 
-        // Reentrancy attempt via receive() should be blocked by ReentrancyGuard
-        attacker.attack();
+        uint256 balBefore = address(attacker).balance;
+        attacker.attack(resultId);
 
-        // Only one finalization should have occurred
-        assertTrue(verifier.isResultValid(resultId));
-        assertEq(attacker.attackCount(), 1); // receive called once, re-entry failed
+        // The inner call reverted with the reentrancy guard's error
+        assertEq(attacker.attackCount(), 1);
+        assertEq(
+            attacker.lastRevertData(), abi.encodeWithSelector(ReentrancyGuard.ReentrancyGuardReentrantCall.selector)
+        );
+
+        // Only the first result was finalized and only its stake was returned
+        assertTrue(verifier.getResult(resultId).finalized);
+        assertFalse(verifier.getResult(resultId2).finalized);
+        assertEq(address(attacker).balance, balBefore + 0.1 ether);
     }
 
     function test_reentrancyOnDisputeResolution() public {
         ReentrantChallenger attacker = new ReentrantChallenger(payable(address(verifier)));
         vm.deal(address(attacker), 10 ether);
 
-        // Submit result from submitter
+        // Submit two results from submitter; the attacker contract challenges both
         bytes32 resultId = _submitResult(submitter, "result-1");
-
-        // Challenge from attacker contract
-        attacker.setTarget(resultId);
+        vm.roll(block.number + 1);
+        bytes32 resultId2 = _submitResult(submitter, "result-1");
         attacker.challengeAndWait{value: 0.1 ether}(resultId);
+        attacker.challengeAndWait{value: 0.1 ether}(resultId2);
+
+        // On payout for the first dispute, the attacker re-enters on the second
+        attacker.setTarget(resultId2);
 
         // Fast forward past dispute window — challenger wins
         vm.warp(block.timestamp + 24 hours + 1);
 
-        // Resolve — payout goes to attacker's receive() which tries re-entry
+        uint256 balBefore = address(attacker).balance;
         verifier.resolveDisputeByTimeout(resultId);
 
-        // Dispute resolved once, re-entry blocked
-        assertTrue(verifier.disputeResolved(resultId));
+        // The inner call reverted with the reentrancy guard's error
         assertEq(attacker.attackCount(), 1);
-    }
+        assertEq(
+            attacker.lastRevertData(), abi.encodeWithSelector(ReentrancyGuard.ReentrancyGuardReentrantCall.selector)
+        );
 
-    function test_reentrancyOnExtendDisputeWindow() public {
-        ReentrantExtender attacker = new ReentrantExtender(payable(address(verifier)));
-        vm.deal(address(attacker), 10 ether);
-
-        // Submit result from attacker so it is the submitter
-        bytes memory result = "extend-test";
-        bytes32 resultHash = keccak256(result);
-        bytes32 digest = _buildDigest(modelHash, inputHash, resultHash);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(enclavePrivateKey, digest);
-        bytes memory attestation = abi.encodePacked(r, s, v);
-
-        vm.prank(address(attacker));
-        bytes32 resultId = verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, result, attestation);
-
-        // Challenge from a regular address
-        vm.prank(challenger);
-        verifier.challenge{value: 0.1 ether}(resultId);
-
-        // Attacker tries extend + re-entrant extend via finalize callback
-        attacker.setTarget(resultId);
-        attacker.attackExtend();
-
-        // Only 1 extension should have happened
-        assertEq(attacker.attackCount(), 0); // receive never called (no ETH sent)
+        // Only the first dispute was resolved and only its pot (stake + bond) was paid
+        assertTrue(verifier.disputeResolved(resultId));
+        assertFalse(verifier.disputeResolved(resultId2));
+        assertEq(address(attacker).balance, balBefore + 0.2 ether);
     }
 
     // ========================================================================
@@ -598,10 +568,13 @@ contract TEEMLVerifierSecurityTest is Test, DeployTEEMLVerifierHelper {
     function test_pauseBlocksSubmitAndChallenge() public {
         verifier.pause();
 
-        // Submit blocked
+        // Submit with a valid attestation is blocked by the pause
+        bytes memory result = "result";
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(enclavePrivateKey, _buildDigest(modelHash, inputHash, keccak256(result)));
         vm.prank(submitter);
-        vm.expectRevert();
-        verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, "result", "attestation");
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, result, abi.encodePacked(r, s, v));
 
         // Unpause
         verifier.unpause();
@@ -614,7 +587,7 @@ contract TEEMLVerifierSecurityTest is Test, DeployTEEMLVerifierHelper {
 
         // Challenge blocked
         vm.prank(challenger);
-        vm.expectRevert();
+        vm.expectRevert(Pausable.EnforcedPause.selector);
         verifier.challenge{value: 0.1 ether}(resultId);
     }
 
@@ -651,12 +624,9 @@ contract TEEMLVerifierSecurityTest is Test, DeployTEEMLVerifierHelper {
     // ========================================================================
 
     function test_eip712_crossChainReplayBlocked() public {
-        // Deploy a second verifier on a different "chain" (different chainId)
-        // by using vm.chainId to simulate a fork
+        // Same verifier address on two chains: sign for chain A, then switch
+        // vm.chainId and replay against the same contract
         uint256 originalChainId = block.chainid;
-
-        // Deploy verifier on chain A (current chain)
-        // verifier is already deployed in setUp at originalChainId
 
         // Create attestation for chain A
         bytes memory result = "cross-chain-test";
@@ -681,18 +651,15 @@ contract TEEMLVerifierSecurityTest is Test, DeployTEEMLVerifierHelper {
         vm.prank(submitter);
         verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, result, attestationA);
 
-        // Now switch to chain B (different chainId)
+        // Now switch to chain B (different chainId); new block so the resultId differs
         vm.chainId(originalChainId + 1);
+        vm.roll(block.number + 1);
 
-        // Deploy a second verifier on chain B
-        TEEMLVerifier verifierB = _deployTEEMLVerifier(admin, address(0xDEAD));
-        verifierB.registerEnclave(enclaveKey, bytes32(uint256(0xBEEF)));
-
-        // Try to replay chain A's attestation on chain B -- should fail
-        // because the domain separator includes chainId
+        // Replay chain A's attestation against the same verifier -- the domain
+        // separator includes chainId, so the signature recovers an unregistered key
         vm.prank(submitter);
-        vm.expectRevert(); // ecrecover recovers wrong address due to different domain
-        verifierB.submitResult{value: 0.1 ether}(modelHash, inputHash, result, attestationA);
+        vm.expectRevert(ITEEMLVerifier.UnregisteredEnclave.selector);
+        verifier.submitResult{value: 0.1 ether}(modelHash, inputHash, result, attestationA);
 
         // Restore original chainId
         vm.chainId(originalChainId);

@@ -220,20 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn test_timestamp_freshness_boundary_exact() {
+    fn test_timestamp_freshness_one_second_past_max_age_rejected() {
         let ts = now_secs();
         let max_age = 60;
 
-        // Exactly at the boundary (60 seconds ago). Due to timing this may
-        // be accepted (if now - ts == 60, the check is > not >=).
-        // The point is that values right at the boundary behave consistently.
-        let at_boundary = ts - max_age;
-        let result = check_timestamp(at_boundary, max_age);
-        // Either accepted or rejected is fine at the exact boundary --
-        // just verify it does not panic.
-        let _ = result;
-
-        // One second past the boundary should definitely be rejected.
+        // The exact boundary is not tested: check_timestamp reads the clock
+        // itself.
         assert!(!check_timestamp(ts - max_age - 1, max_age));
     }
 
@@ -254,12 +246,8 @@ mod tests {
 
     #[test]
     fn test_timestamp_freshness_zero_max_age() {
-        // With max_age=0, only the exact current timestamp should pass.
+        // With max_age=0, a timestamp one second old is rejected.
         let ts = now_secs();
-        // Current timestamp might pass or fail depending on timing.
-        let _ = check_timestamp(ts, 0);
-
-        // Anything in the past should fail.
         assert!(!check_timestamp(ts - 1, 0));
     }
 

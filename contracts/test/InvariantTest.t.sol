@@ -56,9 +56,6 @@ contract TEEMLVerifierHandler is Test {
     // Ghost variables for invariant tracking
     uint256 public ghost_totalActiveStakes;
     uint256 public ghost_totalActiveChallengeBonds;
-    uint256 public ghost_disputesResolvedProverPaid;
-    uint256 public ghost_disputesResolvedChallengerPaid;
-    uint256 public ghost_disputesResolvedTotal;
 
     // Track all result IDs for iteration
     bytes32[] public allResultIds;
@@ -68,6 +65,12 @@ contract TEEMLVerifierHandler is Test {
     mapping(bytes32 => uint256) public resultStake;
     mapping(bytes32 => uint256) public resultBond;
     mapping(bytes32 => bool) public resultSettled; // finalized or dispute resolved
+
+    // Dispute payouts: balance changes measured around each resolve call
+    bytes32[] public resolvedResultIds;
+    mapping(bytes32 => bool) public resultProverShouldWin;
+    mapping(bytes32 => uint256) public resultPaidToSubmitter;
+    mapping(bytes32 => uint256) public resultPaidToChallenger;
 
     // Counters for calls
     uint256 public submitCount;
@@ -191,14 +194,12 @@ contract TEEMLVerifierHandler is Test {
         uint256 stake = resultStake[resultId];
         uint256 bond = resultBond[resultId];
 
-        verifier.resolveDispute(resultId, hex"", bytes32(0), hex"", hex"");
+        _resolveAndRecordPayouts(resultId, true, false);
 
         // Prover gets stake + bond
         ghost_totalActiveStakes -= stake;
         ghost_totalActiveChallengeBonds -= bond;
         resultSettled[resultId] = true;
-        ghost_disputesResolvedProverPaid++;
-        ghost_disputesResolvedTotal++;
         resolveCount++;
     }
 
@@ -216,14 +217,12 @@ contract TEEMLVerifierHandler is Test {
         uint256 stake = resultStake[resultId];
         uint256 bond = resultBond[resultId];
 
-        verifier.resolveDispute(resultId, hex"", bytes32(0), hex"", hex"");
+        _resolveAndRecordPayouts(resultId, false, false);
 
         // Challenger gets stake + bond
         ghost_totalActiveStakes -= stake;
         ghost_totalActiveChallengeBonds -= bond;
         resultSettled[resultId] = true;
-        ghost_disputesResolvedChallengerPaid++;
-        ghost_disputesResolvedTotal++;
         resolveCount++;
     }
 
@@ -245,18 +244,38 @@ contract TEEMLVerifierHandler is Test {
         uint256 stake = resultStake[resultId];
         uint256 bond = resultBond[resultId];
 
-        verifier.resolveDisputeByTimeout(resultId);
+        _resolveAndRecordPayouts(resultId, false, true);
 
         // Challenger gets stake + bond
         ghost_totalActiveStakes -= stake;
         ghost_totalActiveChallengeBonds -= bond;
         resultSettled[resultId] = true;
-        ghost_disputesResolvedChallengerPaid++;
-        ghost_disputesResolvedTotal++;
         resolveTimeoutCount++;
     }
 
     // ---- Internal helpers ----
+
+    /// @dev Resolve a dispute and record how much the submitter (this handler) and the
+    ///      challenger each received. Resolve calls send no ETH, so balances cannot drop;
+    ///      a drop is recorded as 0 so the invariant still sees the missing payout.
+    function _resolveAndRecordPayouts(bytes32 resultId, bool proverShouldWin, bool byTimeout) internal {
+        address challenger = verifier.getResult(resultId).challenger;
+        uint256 submitterBefore = address(this).balance;
+        uint256 challengerBefore = challenger.balance;
+
+        if (byTimeout) {
+            verifier.resolveDisputeByTimeout(resultId);
+        } else {
+            verifier.resolveDispute(resultId, hex"", bytes32(0), hex"", hex"");
+        }
+
+        uint256 submitterAfter = address(this).balance;
+        uint256 challengerAfter = challenger.balance;
+        resultPaidToSubmitter[resultId] = submitterAfter > submitterBefore ? submitterAfter - submitterBefore : 0;
+        resultPaidToChallenger[resultId] = challengerAfter > challengerBefore ? challengerAfter - challengerBefore : 0;
+        resultProverShouldWin[resultId] = proverShouldWin;
+        resolvedResultIds.push(resultId);
+    }
 
     function _findChallengeableResult(uint256 seed) internal view returns (bytes32) {
         uint256 len = allResultIds.length;
@@ -303,6 +322,10 @@ contract TEEMLVerifierHandler is Test {
     function allResultIdsLength() external view returns (uint256) {
         return allResultIds.length;
     }
+
+    function resolvedResultIdsLength() external view returns (uint256) {
+        return resolvedResultIds.length;
+    }
 }
 
 // =============================================================================
@@ -324,6 +347,7 @@ contract ExecutionEngineHandler is Test {
     uint256[] public allRequestIds;
     mapping(uint256 => uint256) public requestTip;
     mapping(uint256 => bool) public requestSettled; // completed, cancelled, or expired
+    mapping(uint256 => uint256) public requestRefund; // requester balance increase measured around cancel
 
     uint256 public requestCount;
     uint256 public cancelCount;
@@ -365,8 +389,11 @@ contract ExecutionEngineHandler is Test {
 
         uint256 tip = requestTip[reqId];
 
-        // cancelExecution checks msg.sender == requester, so we prank as this contract (the requester)
+        // cancelExecution checks msg.sender == requester; this contract is the requester
+        uint256 balBefore = address(this).balance;
         engine.cancelExecution(reqId);
+        uint256 balAfter = address(this).balance;
+        requestRefund[reqId] = balAfter > balBefore ? balAfter - balBefore : 0;
 
         ghost_totalUnclaimedTips -= tip;
         ghost_cancelledRefunds += tip;
@@ -512,14 +539,25 @@ contract TEEMLVerifierInvariantTest is Test, DeployTEEMLVerifierHelper {
         }
     }
 
-    /// @notice INVARIANT 4: After dispute resolution, exactly one party gets paid.
-    ///         Total disputes resolved = prover wins + challenger wins.
+    /// @notice INVARIANT 4: After dispute resolution, exactly one party gets paid: the winner
+    ///         receives stake + bond and the loser receives nothing. Payouts are the balance
+    ///         changes the handler measured around each resolve call.
     function invariant_tee_dispute_resolution_exactly_one_party_paid() public view {
-        uint256 total = handler.ghost_disputesResolvedTotal();
-        uint256 proverPaid = handler.ghost_disputesResolvedProverPaid();
-        uint256 challengerPaid = handler.ghost_disputesResolvedChallengerPaid();
+        uint256 len = handler.resolvedResultIdsLength();
+        for (uint256 i = 0; i < len; i++) {
+            bytes32 resultId = handler.resolvedResultIds(i);
+            uint256 pot = handler.resultStake(resultId) + handler.resultBond(resultId);
+            uint256 toSubmitter = handler.resultPaidToSubmitter(resultId);
+            uint256 toChallenger = handler.resultPaidToChallenger(resultId);
 
-        assertEq(total, proverPaid + challengerPaid, "Total resolved disputes must equal prover wins + challenger wins");
+            if (handler.resultProverShouldWin(resultId)) {
+                assertEq(toSubmitter, pot, "Prover win must pay stake + bond to the submitter");
+                assertEq(toChallenger, 0, "Prover win must pay nothing to the challenger");
+            } else {
+                assertEq(toChallenger, pot, "Challenger win must pay stake + bond to the challenger");
+                assertEq(toSubmitter, 0, "Challenger win must pay nothing to the submitter");
+            }
+        }
     }
 
     /// @notice INVARIANT: Ghost tracking is consistent -- total obligations never go negative.
@@ -533,12 +571,6 @@ contract TEEMLVerifierInvariantTest is Test, DeployTEEMLVerifierHelper {
 
         // Total settled results cannot exceed total submitted
         assertLe(totalFinalizes + totalResolves, totalSubmits, "Settled results must not exceed submitted results");
-    }
-
-    /// @notice Summarize after invariant run (called by Foundry after invariant sequence).
-    function invariant_callSummary() public view {
-        // This invariant always passes -- it just logs stats for debugging
-        // Uncomment the emit lines if you need debug output
     }
 }
 
@@ -582,8 +614,8 @@ contract ExecutionEngineInvariantTest is Test {
         assertGe(contractBalance, totalUnclaimed, "ExecutionEngine balance must cover all unclaimed tips");
     }
 
-    /// @notice INVARIANT 5: Cancelled requests always result in the requester being refunded.
-    ///         We track that cancelled refunds match expected amounts.
+    /// @notice INVARIANT 5: Cancelled requests refund the requester the full tip.
+    ///         The refund is the requester balance change the handler measured around cancel.
     function invariant_engine_cancel_refunds_requester() public view {
         uint256 len = handler.allRequestIdsLength();
         for (uint256 i = 0; i < len; i++) {
@@ -591,8 +623,7 @@ contract ExecutionEngineInvariantTest is Test {
             ExecutionEngine.ExecutionRequest memory req = engine.getRequest(reqId);
 
             if (req.status == ExecutionEngine.RequestStatus.Cancelled) {
-                // The request must have been marked as settled in our handler
-                assertTrue(handler.requestSettled(reqId), "Cancelled request must be tracked as settled (refunded)");
+                assertEq(handler.requestRefund(reqId), handler.requestTip(reqId), "Cancel must refund the full tip");
             }
         }
     }
@@ -644,6 +675,7 @@ contract ProverRegistryHandler is Test {
 
     uint256 public registerCount;
     uint256 public deactivateCount;
+    uint256 public reactivateCount; // addStake calls that made an inactive prover active
     uint256 public addStakeCount;
     uint256 public withdrawCount;
     uint256 public slashCount;
@@ -696,12 +728,19 @@ contract ProverRegistryHandler is Test {
 
         uint256 idx = seed % registeredProvers.length;
         address prover = registeredProvers[idx];
+        bool wasActive = registry.isActive(prover);
 
         token.mint(prover, amount);
         vm.startPrank(prover);
         token.approve(address(registry), amount);
         registry.addStake(amount);
         vm.stopPrank();
+
+        // addStake reactivates an inactive prover whose stake reaches the minimum
+        if (!wasActive && registry.isActive(prover)) {
+            ghost_activeProverCount++;
+            reactivateCount++;
+        }
 
         ghost_totalIndividualStakes += amount;
         proverStakes[prover] += amount;
@@ -792,14 +831,18 @@ contract ProverRegistryHandler is Test {
 
 contract ProverReputationHandler is Test {
     ProverReputation public rep;
+    address public owner; // slash is onlyOwner
 
     // Track registered provers
     address[] public registeredProvers;
     mapping(address => bool) public isRegistered;
 
+    // Provers the handler has seen banned (the handler never calls unban)
+    address[] public bannedProvers;
+    mapping(address => bool) public seenBanned;
+
     // Ghost variables
     uint256 public ghost_totalRegistered;
-    uint256 public ghost_bannedCount;
 
     uint256 public successCount;
     uint256 public failureCount;
@@ -808,6 +851,7 @@ contract ProverReputationHandler is Test {
 
     constructor(ProverReputation _rep) {
         rep = _rep;
+        owner = _rep.owner();
     }
 
     /// @notice Register a new prover.
@@ -873,11 +917,15 @@ contract ProverReputationHandler is Test {
             }
         }
 
+        vm.prank(owner);
         rep.slash(prover, "invariant slash", penaltyBps);
 
-        // Check if auto-banned
+        // Record provers that are now banned
         r = rep.getReputation(prover);
-        if (r.isBanned) ghost_bannedCount++;
+        if (r.isBanned && !seenBanned[prover]) {
+            seenBanned[prover] = true;
+            bannedProvers.push(prover);
+        }
 
         slashCount++;
     }
@@ -898,6 +946,10 @@ contract ProverReputationHandler is Test {
 
     function registeredProversLength() external view returns (uint256) {
         return registeredProvers.length;
+    }
+
+    function bannedProversLength() external view returns (uint256) {
+        return bannedProvers.length;
     }
 }
 
@@ -952,17 +1004,17 @@ contract ProverRegistryInvariantTest is Test {
             }
         }
         assertEq(registry.activeProverCount(), activeCount, "activeProverCount must match actual active provers");
+        assertEq(activeCount, handler.ghost_activeProverCount(), "active provers must match the handler's count");
     }
 
-    /// @notice INVARIANT: No prover can have a stake that underflowed (would be extremely large).
-    ///         Since we use uint256 and Solidity 0.8+ has overflow checks, this is a safety net.
-    function invariant_registry_no_negative_stake() public view {
+    /// @notice INVARIANT: Each prover's stake matches the handler's record of what it
+    ///         staked, added, withdrew and lost to slashing.
+    function invariant_registry_stake_matches_handler() public view {
         uint256 len = handler.registeredProversLength();
         for (uint256 i = 0; i < len; i++) {
             address prover = handler.registeredProvers(i);
             ProverRegistry.Prover memory p = registry.getProver(prover);
-            // A uint256 underflow in 0.8+ would revert, but sanity check the value is reasonable
-            assertLe(p.stake, 100_000 ether, "individual stake should not be unreasonably large");
+            assertEq(p.stake, handler.proverStakes(prover), "prover stake must match the handler's record");
         }
     }
 
@@ -972,8 +1024,12 @@ contract ProverRegistryInvariantTest is Test {
         uint256 totalDeactivated = handler.deactivateCount();
         uint256 totalSlashed = handler.slashCount();
 
-        // Deactivations + slashes cannot exceed registrations (slashes may also deactivate)
-        assertLe(totalDeactivated, totalRegistered, "deactivations should not exceed registrations");
+        // Each deactivation needs an active prover, which comes from a registration or a reactivation
+        assertLe(
+            totalDeactivated,
+            totalRegistered + handler.reactivateCount(),
+            "deactivations should not exceed registrations + reactivations"
+        );
         assertLe(totalSlashed, totalRegistered * 100, "slashes should be bounded"); // Multiple slashes per prover OK
     }
 }
@@ -1007,20 +1063,13 @@ contract ProverReputationInvariantTest is Test {
         }
     }
 
-    /// @notice INVARIANT: Banned provers stay banned (unless explicitly unbanned, which handler does not do).
+    /// @notice INVARIANT: Banned provers stay banned. The handler records every prover it has
+    ///         seen banned and never calls unban().
     function invariant_reputation_banned_stay_banned() public view {
-        // Since the handler never calls unban(), any prover that was auto-banned
-        // (score reached 0 via slash) should remain banned.
-        // We verify that banned provers have score == 0 OR were explicitly banned.
-        uint256 len = handler.registeredProversLength();
+        uint256 len = handler.bannedProversLength();
         for (uint256 i = 0; i < len; i++) {
-            address prover = handler.registeredProvers(i);
-            ProverReputation.Reputation memory r = rep.getReputation(prover);
-            if (r.isBanned) {
-                // Banned provers should not be processable (handler skips them)
-                // This is a consistency check -- banned status persists
-                assertTrue(r.isBanned, "banned flag should persist");
-            }
+            address prover = handler.bannedProvers(i);
+            assertTrue(rep.getReputation(prover).isBanned, "a prover seen banned must stay banned");
         }
     }
 
@@ -1043,12 +1092,5 @@ contract ProverReputationInvariantTest is Test {
         assertEq(
             rep.totalProvers(), handler.ghost_totalRegistered(), "totalProvers must match handler's registration count"
         );
-    }
-
-    /// @notice INVARIANT: Ghost variables are consistent with action counts.
-    function invariant_reputation_ghost_sane() public view {
-        uint256 totalActions = handler.successCount() + handler.failureCount() + handler.abandonCount();
-        // Total actions should be finite and bounded by test execution
-        assertLe(totalActions, 100_000, "total actions should be bounded");
     }
 }

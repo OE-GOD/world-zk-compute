@@ -1,7 +1,7 @@
 /**
  * Tests for the standalone checkHealth() and checkReady() functions.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { checkHealth, checkReady } from '../health';
 import type { IndexerHealthResponse, IndexerReadyResponse } from '../health';
 import { ServiceHealthError, TimeoutError, NetworkError } from '../errors';
@@ -16,9 +16,39 @@ function restoreFetch() {
   globalThis.fetch = originalFetch;
 }
 
+/**
+ * A fetch that sends 200 headers and the start of a JSON body, then stalls.
+ * Like a real fetch, the body stream fails with AbortError once the
+ * request's signal aborts.
+ */
+function stallingBodyFetch(): typeof fetch {
+  return async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"status":'));
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+}
+
+function jsonResponse(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
 describe('checkHealth', () => {
   afterEach(() => {
     restoreFetch();
+    vi.useRealTimers();
   });
 
   it('returns a typed health response when the indexer is healthy', async () => {
@@ -96,7 +126,7 @@ describe('checkHealth', () => {
           last_indexed_block: 0,
           total_results: 0,
         }),
-        { status: 500, headers: { 'Content-Type': 'application/json' } },
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
       ),
     );
 
@@ -141,6 +171,7 @@ describe('checkHealth', () => {
   });
 
   it('defaults to 5000ms timeout', async () => {
+    vi.useFakeTimers();
     mockFetch(async (_input: RequestInfo | URL, init?: RequestInit) => {
       return new Promise<Response>((_resolve, reject) => {
         if (init?.signal) {
@@ -153,12 +184,23 @@ describe('checkHealth', () => {
       });
     });
 
-    try {
-      await checkHealth('http://localhost:8081', { timeout: 10 });
-    } catch (e) {
-      expect(e).toBeInstanceOf(TimeoutError);
-      expect((e as TimeoutError).timeoutMs).toBe(10);
-    }
+    // No timeout option, so the default applies.
+    let settled = false;
+    const outcome = checkHealth('http://localhost:8081').then(
+      () => 'resolved',
+      (e: unknown) => e,
+    ).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(true);
+
+    const err = await outcome;
+    expect(err).toBeInstanceOf(TimeoutError);
+    expect((err as TimeoutError).timeoutMs).toBe(5000);
   });
 
   it('strips trailing slash from indexer URL', async () => {
@@ -228,6 +270,37 @@ describe('checkHealth', () => {
     );
 
     // Missing status field defaults to 'unknown', which is not 'ok'
+    await expect(checkHealth('http://localhost:8081')).rejects.toThrow(
+      ServiceHealthError,
+    );
+  });
+
+  it('times out when the body stalls after the headers arrive', async () => {
+    mockFetch(stallingBodyFetch());
+    await expect(
+      checkHealth('http://localhost:8081', { timeout: 50 }),
+    ).rejects.toThrow(TimeoutError);
+  }, 2000);
+
+  it('reports a rate-limited answer as a failed check with its HTTP status', async () => {
+    mockFetch(async () => jsonResponse({ error: 'rate limit exceeded' }, 429));
+    const err = await checkHealth('http://localhost:8081').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err).not.toBeInstanceOf(ServiceHealthError);
+    expect((err as NetworkError).httpStatus).toBe(429);
+  });
+
+  it('reports a 503 without a JSON body as a failed check with its HTTP status', async () => {
+    mockFetch(async () => new Response('<html>Service Unavailable</html>', { status: 503 }));
+    const err = await checkHealth('http://localhost:8081').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect((err as NetworkError).httpStatus).toBe(503);
+  });
+
+  it('treats a 503 as unhealthy even when the body says ok', async () => {
+    mockFetch(async () =>
+      jsonResponse({ status: 'ok', last_indexed_block: 5, total_results: 1 }, 503),
+    );
     await expect(checkHealth('http://localhost:8081')).rejects.toThrow(
       ServiceHealthError,
     );
@@ -378,6 +451,28 @@ describe('checkReady', () => {
     await expect(
       checkReady('http://localhost:8081', { timeout: 50 }),
     ).rejects.toThrow(TimeoutError);
+  });
+
+  it('times out when the body stalls after the headers arrive', async () => {
+    mockFetch(stallingBodyFetch());
+    await expect(
+      checkReady('http://localhost:8081', { timeout: 50 }),
+    ).rejects.toThrow(TimeoutError);
+  }, 2000);
+
+  it('reports a rate-limited answer as a failed check with its HTTP status', async () => {
+    mockFetch(async () => jsonResponse({ error: 'rate limit exceeded' }, 429));
+    const err = await checkReady('http://localhost:8081').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect((err as NetworkError).httpStatus).toBe(429);
+  });
+
+  it('reports not ready for a 503 even when the body says ready', async () => {
+    mockFetch(async () =>
+      jsonResponse({ ready: true, checks: { db: 'ok', indexing: 'ok' } }, 503),
+    );
+    const ready = await checkReady('http://localhost:8081');
+    expect(ready.ready).toBe(false);
   });
 
   it('exports IndexerReadyResponse type correctly', () => {

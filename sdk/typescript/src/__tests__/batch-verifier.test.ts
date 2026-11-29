@@ -304,62 +304,125 @@ describe('BatchVerifier.cancel()', () => {
     // Calling cancel before any verification should be safe (no-op)
     expect(() => verifier.cancel()).not.toThrow();
   });
-
-  it('AbortController signal is respected by checking aborted state', () => {
-    const controller = new AbortController();
-    expect(controller.signal.aborted).toBe(false);
-    controller.abort();
-    expect(controller.signal.aborted).toBe(true);
-  });
-
-  it('external AbortSignal can be passed via options', () => {
-    // This tests the type system — ensure signal is accepted in BatchVerifyOptions
-    const controller = new AbortController();
-    const _options = {
-      signal: controller.signal,
-      onProgress: (_event: ProgressEvent) => {},
-      skipCleanup: false,
-    };
-    // The options should be type-compatible (no compile error means success)
-    expect(_options.signal).toBe(controller.signal);
-  });
 });
 
-// ─── BatchVerifyResult cancelled field ───
+// ─── verifyBatch cancellation (mocked clients) ───
 
-describe('BatchVerifyResult.cancelled', () => {
-  it('result type includes cancelled field', () => {
-    const result = {
-      sessionId: '0xabc' as `0x${string}`,
-      startStep: { txHash: '0x1' as `0x${string}`, gasUsed: 100n, blockNumber: 1n },
-      continueSteps: [],
-      finalizeSteps: [],
-      totalGasUsed: 100n,
-      durationMs: 1000,
-      cancelled: false,
+describe('BatchVerifier.verifyBatch cancellation', () => {
+  const contract = '0x1111111111111111111111111111111111111111' as `0x${string}`;
+  const circuitHash = `0x${'aa'.repeat(32)}` as `0x${string}`;
+  const sessionId = `0x${'bb'.repeat(32)}` as `0x${string}`;
+  const input = {
+    proof: '0xdeadbeef' as `0x${string}`,
+    circuitHash,
+    publicInputs: '0x01' as `0x${string}`,
+    gensData: '0x02' as `0x${string}`,
+  };
+
+  // A BatchVerifier whose public and wallet clients are mocks. The session
+  // has 3 continue batches and is finalized after one finalize tx, so a full
+  // run sends 6 transactions.
+  function createMockedVerifier() {
+    const verifier = new BatchVerifier({
+      rpcUrl: 'http://localhost:8545',
+      privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' as `0x${string}`,
+      contractAddress: contract,
+    });
+    let txCount = 0;
+    const writeContract = vi.fn(async () => {
+      txCount++;
+      return `0x${txCount.toString(16).padStart(64, '0')}` as `0x${string}`;
+    });
+    const publicClient = {
+      readContract: vi.fn(async ({ functionName }: { functionName: string }) =>
+        functionName === 'isDAGCircuitActive' ? true : [circuitHash, 0n, 3n, true, 0n, 0n],
+      ),
+      estimateGas: vi.fn(async () => 100_000n),
+      waitForTransactionReceipt: vi.fn(async ({ hash }: { hash: `0x${string}` }) => ({
+        transactionHash: hash,
+        status: 'success',
+        gasUsed: 1_000n,
+        blockNumber: 1n,
+        logs: [{ address: contract, topics: ['0x01', sessionId, circuitHash], data: '0x' }],
+      })),
     };
-    expect(result.cancelled).toBe(false);
+    const walletClient = {
+      writeContract,
+      account: { address: '0x2222222222222222222222222222222222222222' },
+    };
+    Object.assign(verifier, { publicClient, walletClient });
+    const sentFunctions = () =>
+      writeContract.mock.calls.map((c) => (c as unknown as [{ functionName: string }])[0].functionName);
+    return { verifier, writeContract, sentFunctions };
+  }
 
-    const cancelledResult = { ...result, cancelled: true };
-    expect(cancelledResult.cancelled).toBe(true);
+  it('sends start, 3 continue, finalize and cleanup when not cancelled', async () => {
+    const { verifier, sentFunctions } = createMockedVerifier();
+    const result = await verifier.verifyBatch(input);
+
+    expect(result.cancelled).toBe(false);
+    expect(result.sessionId).toBe(sessionId);
+    expect(sentFunctions()).toEqual([
+      'startDAGBatchVerify',
+      'continueDAGBatchVerify',
+      'continueDAGBatchVerify',
+      'continueDAGBatchVerify',
+      'finalizeDAGBatchVerify',
+      'cleanupDAGBatchSession',
+    ]);
+  });
+
+  it('cancel() from onProgress stops before the next transaction', async () => {
+    const { verifier, sentFunctions } = createMockedVerifier();
+    const result = await verifier.verifyBatch(input, {
+      onProgress: (event: ProgressEvent) => {
+        // Cancel once the first continue tx is mined.
+        if (event.phase === 'continue' && event.stepIndex === 0 && event.txHash) {
+          verifier.cancel();
+        }
+      },
+    });
+
+    expect(result.cancelled).toBe(true);
+    expect(sentFunctions()).toEqual(['startDAGBatchVerify', 'continueDAGBatchVerify']);
+    expect(result.continueSteps).toHaveLength(1);
+    expect(result.finalizeSteps).toHaveLength(0);
+    expect(result.cleanupStep).toBeUndefined();
+  });
+
+  it('aborting an external AbortSignal stops before the next transaction', async () => {
+    const { verifier, sentFunctions } = createMockedVerifier();
+    const controller = new AbortController();
+    const result = await verifier.verifyBatch(input, {
+      signal: controller.signal,
+      onProgress: (event: ProgressEvent) => {
+        if (event.phase === 'continue' && event.stepIndex === 0 && event.txHash) {
+          controller.abort();
+        }
+      },
+    });
+
+    expect(result.cancelled).toBe(true);
+    expect(sentFunctions()).toEqual(['startDAGBatchVerify', 'continueDAGBatchVerify']);
+    expect(result.finalizeSteps).toHaveLength(0);
+    expect(result.cleanupStep).toBeUndefined();
+  });
+
+  it('an already-aborted signal throws BatchVerificationCancelledError before any transaction', async () => {
+    const { verifier, writeContract } = createMockedVerifier();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      verifier.verifyBatch(input, { signal: controller.signal }),
+    ).rejects.toBeInstanceOf(BatchVerificationCancelledError);
+    expect(writeContract).not.toHaveBeenCalled();
   });
 });
 
 // ─── ETA estimation integration (using ProgressTracker) ───
 
 describe('ETA estimation integration', () => {
-  it('computes reasonable ETA given step history', () => {
-    // Simulate: 3 steps done at 1s each, 7 remaining
-    const tracker = new ProgressTracker(0);
-    tracker.recordStep(1000);
-    tracker.recordStep(2000);
-    tracker.recordStep(3000);
-
-    // Average = 3000/3 = 1000ms per step
-    const eta = tracker.estimateRemainingMs(7);
-    expect(eta).toBe(7000); // 7 * 1000ms
-  });
-
   it('ETA decreases as more steps complete', () => {
     const tracker = new ProgressTracker(0);
     const totalSteps = 10;

@@ -7,9 +7,11 @@ on:
     branches: [main]
     paths:
       - 'contracts/stylus/**'
+      - 'contracts/test/fixtures/phase1a_dag_fixture.json'
   pull_request:
     paths:
       - 'contracts/stylus/**'
+      - 'contracts/test/fixtures/phase1a_dag_fixture.json'
   workflow_dispatch:
 
 env:

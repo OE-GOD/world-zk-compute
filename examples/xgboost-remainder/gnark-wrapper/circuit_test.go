@@ -11,6 +11,14 @@ import (
 	"github.com/consensys/gnark/test"
 )
 
+// frMod is the BN254 scalar field, the field gnark circuits run in. The native
+// helpers below compute expected public outputs in it.
+var frMod = ecc.BN254.ScalarField()
+
+// ProverSucceeded and ProverFailed run gnark's test engine and constraint
+// solver under plain go test. Groth16 setup, prove and verify run only with
+// go test -tags=prover_checks.
+
 // ============================================================
 // Small config tests (regression)
 // ============================================================
@@ -36,7 +44,7 @@ func TestSmallCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("SmallConfig Groth16 proof verified successfully")
+	t.Log("SmallConfig valid witness accepted")
 }
 
 func TestSmallCircuitRejectsInvalidWitness(t *testing.T) {
@@ -96,7 +104,7 @@ func TestMediumCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("MediumConfig Groth16 proof verified successfully")
+	t.Log("MediumConfig valid witness accepted")
 }
 
 func TestMediumCircuitRejectsInvalidWitness(t *testing.T) {
@@ -485,7 +493,7 @@ func TestVariableNumVarsCircuitProves(t *testing.T) {
 		test.WithCurves(ecc.BN254),
 		test.WithBackends(backend.GROTH16),
 	)
-	t.Log("VariableNumVars Groth16 proof verified successfully")
+	t.Log("VariableNumVars valid witness accepted")
 }
 
 func TestVariableNumVarsCircuitRejectsInvalidWitness(t *testing.T) {

@@ -4,7 +4,7 @@
 //!
 //! Requires `contracts/test/fixtures/phase1a_dag_fixture.json` for E2E benchmarks.
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 
 fn load_fixture() -> Option<serde_json::Value> {
     let path = concat!(
@@ -182,8 +182,8 @@ fn bench_circuit_desc_encode(c: &mut Criterion) {
     });
 }
 
-/// Measure proof and bundle sizes (runs once, prints to stderr).
-fn bench_proof_sizes(c: &mut Criterion) {
+/// Print proof and bundle sizes to stderr (runs once; times nothing).
+fn bench_proof_sizes(_c: &mut Criterion) {
     let fixture = match load_fixture() {
         Some(f) => f,
         None => {
@@ -228,24 +228,6 @@ fn bench_proof_sizes(c: &mut Criterion) {
         (proof_bytes.len() + gens_bytes.len() + circuit_desc_data.len()) as f64 / 1024.0
     );
     eprintln!("================================================");
-
-    // Use BenchmarkId so the size info appears in criterion output
-    let mut group = c.benchmark_group("proof_sizes");
-    group.bench_with_input(
-        BenchmarkId::new("proof_blob_bytes", proof_bytes.len()),
-        &proof_bytes,
-        |b, data| {
-            b.iter(|| data.len());
-        },
-    );
-    group.bench_with_input(
-        BenchmarkId::new("json_bundle_bytes", json_str.len()),
-        &json_str,
-        |b, data| {
-            b.iter(|| data.len());
-        },
-    );
-    group.finish();
 }
 
 criterion_group! {
