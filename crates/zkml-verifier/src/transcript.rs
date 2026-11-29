@@ -246,7 +246,7 @@ mod tests {
     // Known answers from the Remainder prover's own transcript for the small
     // e2e circuit: contracts/test/fixtures/e2e_fixture.json, fields
     // `circuit_hash_raw`, `transcript_trace` and `challenges` (the same values
-    // are logged in contracts/test/fixtures/transcript_trace.json, lines 1-9).
+    // are logged in contracts/test/fixtures/transcript_trace.log, lines 1-9).
 
     /// A big-endian hex number of up to 64 digits as a U256.
     fn word(hex_str: &str) -> U256 {

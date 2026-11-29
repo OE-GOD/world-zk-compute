@@ -1281,7 +1281,7 @@ contract FiatShamirBridgeTest is Test {
         // Squeeze intermediate challenge
         uint256 challenge = PoseidonSponge.squeeze(sponge);
 
-        // From transcript_trace.json: after_circuit_hash_and_public_inputs
+        // From transcript_trace.log: after_circuit_hash_and_public_inputs
         assertEq(
             challenge,
             0x25386983a875cb8fab4670ee4a8edec51c642529a20fbaea97edb9d06004b066,
@@ -1320,7 +1320,7 @@ contract FiatShamirBridgeTest is Test {
         // Squeeze first challenge
         uint256 challenge = PoseidonSponge.squeeze(sponge);
 
-        // From transcript_trace.json: first_challenge_for_output_claim
+        // From transcript_trace.log: first_challenge_for_output_claim
         assertEq(
             challenge, 0x0d913ea20ccbceea7bb452e44f2b1e1bfd9efe3dca6898d297d23a2b22ea57ad, "first FS challenge mismatch"
         );
