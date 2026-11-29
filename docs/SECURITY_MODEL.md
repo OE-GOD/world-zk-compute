@@ -210,7 +210,7 @@ The contract and prover code have not undergone a formal third-party security au
 
 ### 6.3 Gas Costs Limit On-Chain Verification
 
-Direct GKR+Hyrax verification costs about 198M gas for the phase1a fixture (`eth_estimateGas` on Anvil), exceeding Ethereum L1's 30M block gas limit. The batch verifier splits it into 15 transactions (plus an optional cleanup), but its largest step measures 31.7M gas, also above 30M; the hybrid Stylus+Groth16 path is quoted at ~3-6M gas. `RemainderVerifier` is 136,142 bytes of runtime bytecode, over the 24,576-byte contract size limit of Ethereum mainnet and Sepolia, Arbitrum One and Arbitrum Sepolia, World Chain and World Chain Sepolia, so it cannot be deployed on any of them; `TEEMLVerifier` alone can.
+Direct GKR+Hyrax verification costs about 198M gas for the phase1a fixture (`eth_estimateGas` on Anvil), exceeding Ethereum L1's 30M block gas limit. The batch verifier splits it into 19 transactions (plus an optional cleanup), each measured under 30M (largest 27.7M gas); the hybrid Stylus+Groth16 path is quoted at ~3-6M gas. `RemainderVerifier` is 136,142 bytes of runtime bytecode, over the 24,576-byte contract size limit of Ethereum mainnet and Sepolia, Arbitrum One and Arbitrum Sepolia, World Chain and World Chain Sepolia, so it cannot be deployed on any of them; `TEEMLVerifier` alone can.
 
 **Implication:** On-chain dispute resolution is expensive. The economic security model requires that the prover stake (0.1 ETH) exceeds the ZK proof generation cost for disputes to be economically rational.
 
@@ -260,5 +260,5 @@ The enclave's legacy EIP-191 attestation signs an extended payload including `ch
 | TEE happy path | ~304K (`submitResult` 249,780 + `finalize` 53,888) | TEE hardware + admin | No (submit + finalize) | Active |
 | Direct GKR+Hyrax (Solidity) | ~198M (phase1a fixture) | Math only | Yes, on a local chain only (see 6.3) | E2E tested |
 | Hybrid Stylus+Groth16 | ~3-6M | Math + Groth16 setup | Yes | E2E tested |
-| DAG Batch (multi-tx) | 8.6-31.7M/tx (measured) | Math only | No (15 txs + optional cleanup) | E2E tested |
+| DAG Batch (multi-tx) | 8.6-27.7M/tx (measured) | Math only | No (19 txs + optional cleanup) | E2E tested |
 | Stylus WASM (direct) | ~5-25M | Math only | Yes (Arbitrum) | E2E tested |

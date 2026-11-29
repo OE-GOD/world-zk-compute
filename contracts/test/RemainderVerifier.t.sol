@@ -4996,11 +4996,11 @@ contract DAGBatchVerifierTest is Test, DeployRemainderVerifierHelper {
             verifier.getDAGBatchSession(sessionId);
         assertEq(storedHash, circuitHash, "stored circuit hash");
         assertEq(nextBatch, 0, "nextBatch after start (no compute done)");
-        // 88 compute layers / 8 per batch = 11 batches
-        assertEq(totalBatches, 11, "totalBatches for 88 layers");
+        // 88 compute layers / 6 per batch = 15 batches (ceil)
+        assertEq(totalBatches, 15, "totalBatches for 88 layers");
         assertFalse(finalized, "not finalized yet");
 
-        // Continue batches 0..10 (all compute via continue)
+        // Continue batches 0..14 (all compute via continue)
         for (uint256 i = 0; i < totalBatches; i++) {
             verifier.continueDAGBatchVerify(sessionId, proofHex, publicInputsHex, gensHex);
 
@@ -5236,10 +5236,11 @@ contract DAGBatchVerifierTest is Test, DeployRemainderVerifierHelper {
     // ========================================================================
 
     /// @notice Gas profile for each batch. Logs gas per step and enforces all < 30M.
-    /// Current gas profile (88-layer XGBoost circuit, LAYERS_PER_BATCH=8, GROUPS_PER_FINALIZE_BATCH=16):
-    ///   Start:    ~14M (transcript setup + proof decode + storage writes, NO compute)
-    ///   Continue: ~13-28M (proof decode + 8 layers + storage read/write)
-    ///   Finalize: ~28M per call (proof decode + 16 eval groups + bindings reconstruction)
+    /// Measured gas in this test (phase1a fixture, 88 layers, LAYERS_PER_BATCH=6, GROUPS_PER_FINALIZE_BATCH=16):
+    ///   Start:    20,142,042 (transcript setup + proof decode + storage writes, NO compute)
+    ///   Continue: largest 29,302,222 (batch 0; proof decode + up to 6 layers + storage read/write)
+    ///   Finalize: largest 28,628,801 (proof decode + up to 16 eval groups + bindings reconstruction)
+    /// With LAYERS_PER_BATCH=7, batch 0 measures 30,918,552 here and the test fails.
     function test_dag_batch_gas_per_batch() public {
         uint256 gasBefore = gasleft();
         bytes32 sessionId = verifier.startDAGBatchVerify(proofHex, circuitHash, publicInputsHex, gensHex);

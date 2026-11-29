@@ -63,20 +63,21 @@ echo "-------------------------------------------------------------------"
 while IFS= read -r line; do
     # Each line format: TestContract:test_name() (gas: 12345)
     test_name=$(echo "$line" | sed 's/ (gas:.*//')
-    new_gas=$(echo "$line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*')
+    new_gas=$(echo "$line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*' || true)
 
     if [ -z "$new_gas" ] || [ -z "$test_name" ]; then
         continue
     fi
 
     # Find matching line in baseline
-    baseline_line=$(grep -F "$test_name" "$BASELINE" 2>/dev/null || true)
+    # Whole-name match: a substring match also finds e.g. MockFooTest:test_x() for FooTest:test_x().
+    baseline_line=$(awk -v n="$test_name" 'index($0, n " (") == 1' "$BASELINE" 2>/dev/null || true)
     if [ -z "$baseline_line" ]; then
         # New test, no baseline to compare
         continue
     fi
 
-    baseline_gas=$(echo "$baseline_line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*')
+    baseline_gas=$(echo "$baseline_line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*' || true)
     if [ -z "$baseline_gas" ] || [ "$baseline_gas" -eq 0 ]; then
         continue
     fi
@@ -142,6 +143,34 @@ echo ""
 
 EXEMPT_PATTERN="(DAGBatch|GKRDAG|dag_e2e|dag_hybrid|dag_groth16|dag_verification|dag_build|dag_collect|dag_input|dag_transcript|dag_invalid|dag_wrong|dag_unregistered|dag_register|dag_single_tx|embedded_public|public_value|fixture_loads|hybrid_accepts|hybrid_noncommitted|hybrid_rejects_no_groth16)"
 
+# Exempt by exact name. A snapshot line is the gas of the whole test function, not of one
+# transaction, so these exceed 30M without any single call doing so:
+#   - several batch calls in one test (full batch flows, reentrancy at each step, the
+#     per-step gas test, whose own asserts check each call against 30M);
+#   - direct single-tx DAG verification (about 198M; documented as not fitting a 30M block);
+#   - setups that deploy and upgrade the 136 KB RemainderVerifier, or run the hybrid
+#     E2E script against it.
+EXEMPT_TESTS="
+DAGProofVerifiedEventTest:test_verifyDAGProof_emits_event()
+DAGProofVerifiedEventTest:test_verifyDAGWithGroth16_emits_event()
+IntegrationE2E_BatchTest:test_all_batch_steps_under_30M_gas()
+IntegrationE2E_BatchTest:test_batch_full_flow()
+IntegrationE2E_DAGDirectTest:test_dag_proof_verifies_directly()
+ReentrancyGuardTest:test_reentrancy_cleanup_reverts()
+ReentrancyGuardTest:test_reentrancy_continue_reverts()
+ReentrancyGuardTest:test_reentrancy_finalize_reverts()
+ReentrancyGuardTest:test_reentrancy_start_reverts()
+RemainderVerifierNegativeTest:test_verify_corrupted_proof_fails()
+RemainderVerifierNegativeTest:test_verify_corrupted_sumcheck_messages_fails()
+RemainderVerifierProxyTest:test_upgrade_preserves_state()
+RemainderVerifierProxyTest:test_upgrade_reverts_for_another_proxy()
+RemainderVerifierUpgradeableTest:test_circuitRegistrationPersistsAfterUpgrade()
+StylusAdapterTest:test_verify_dag_proof_stylus_fixture_desc_matches_rust()
+StylusHybridE2EScriptTest:test_stylusHybridE2E_fails_when_hybrid_path_returns_false()
+StylusHybridE2EScriptTest:test_stylusHybridE2E_reports_hybrid_step_not_run_without_ec_verifier()
+StylusHybridE2EScriptTest:test_stylusHybridE2E_skips_without_ec_verifier_when_proof_file_is_outside_readable_folder()
+"
+
 block_limit_violations=0
 block_limit_violation_count=0
 block_limit_exempt_count=0
@@ -151,7 +180,7 @@ echo ""
 
 while IFS= read -r line; do
     test_name=$(echo "$line" | sed 's/ (gas:.*//')
-    gas=$(echo "$line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*')
+    gas=$(echo "$line" | grep -o 'gas: [0-9]*' | grep -o '[0-9]*' || true)
 
     if [ -z "$gas" ] || [ -z "$test_name" ]; then
         continue
@@ -159,7 +188,7 @@ while IFS= read -r line; do
 
     if [ "$gas" -gt "$BLOCK_GAS_LIMIT" ]; then
         # Check if this test is exempt (known multi-tx pattern)
-        if echo "$test_name" | grep -qEi "$EXEMPT_PATTERN"; then
+        if echo "$test_name" | grep -qEi "$EXEMPT_PATTERN" || printf '%s\n' "$EXEMPT_TESTS" | grep -qxF "$test_name"; then
             block_limit_exempt_count=$((block_limit_exempt_count + 1))
         else
             printf "  OVER LIMIT: %-50s %12s gas (limit: %s)\n" "$test_name" "$gas" "$BLOCK_GAS_LIMIT"

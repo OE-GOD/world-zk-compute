@@ -106,7 +106,7 @@ contract StylusSepoliaDeploy is Script {
     function _logVerificationModes(address ecGroth16Verifier, bool useHybrid) private pure {
         console.log("");
         console.log("=== Verification Modes ===");
-        console.log("  1. Solidity (direct GKR):    ~254M gas (15 txs via batch verifier)");
+        console.log("  1. Solidity (direct GKR):    ~198M gas in one tx, or 19 txs via batch verifier");
         console.log("  2. Stylus WASM (full):       ~207M gas (1 tx, exceeds 30M block limit)");
         if (ecGroth16Verifier != address(0) && useHybrid) {
             console.log("  3. Hybrid Stylus+Groth16:    ~3-6M gas (1 tx, within 30M limit) [ACTIVE]");

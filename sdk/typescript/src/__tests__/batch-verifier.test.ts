@@ -205,14 +205,14 @@ describe('BatchVerifier.estimateTransactionCount', () => {
   it('estimates correctly for 88 layers / 34 groups', () => {
     const est = BatchVerifier.estimateTransactionCount(88, 34);
     expect(est.start).toBe(1);
-    expect(est.continue).toBe(11); // ceil(88/8)
+    expect(est.continue).toBe(15); // ceil(88/6)
     expect(est.finalize).toBe(3); // ceil(34/16)
-    expect(est.total).toBe(15); // 1 + 11 + 3
+    expect(est.total).toBe(19); // 1 + 15 + 3
   });
 
   it('handles exact multiples', () => {
-    const est = BatchVerifier.estimateTransactionCount(16, 16);
-    expect(est.continue).toBe(2); // 16/8
+    const est = BatchVerifier.estimateTransactionCount(12, 16);
+    expect(est.continue).toBe(2); // 12/6
     expect(est.finalize).toBe(1); // 16/16
     expect(est.total).toBe(4); // 1 + 2 + 1
   });
@@ -232,8 +232,8 @@ describe('BatchVerifier.estimateTransactionCount', () => {
   });
 
   it('rounds up partial batches', () => {
-    const est = BatchVerifier.estimateTransactionCount(9, 17);
-    expect(est.continue).toBe(2); // ceil(9/8)
+    const est = BatchVerifier.estimateTransactionCount(7, 17);
+    expect(est.continue).toBe(2); // ceil(7/6)
     expect(est.finalize).toBe(2); // ceil(17/16)
     expect(est.total).toBe(5);
   });

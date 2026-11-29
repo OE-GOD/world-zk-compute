@@ -45,11 +45,11 @@ The libraries are not deployed separately: the `RemainderVerifier` artifact has 
 
 For the 88-layer XGBoost DAG circuit (about 198M gas in one transaction for the phase1a fixture, `eth_estimateGas` on Anvil), verification is split across multiple transactions:
 
-- **`LAYERS_PER_BATCH = 8`**: 88 compute layers / 8 = 11 compute batches
+- **`LAYERS_PER_BATCH = 6`**: 88 compute layers / 6 = 15 compute batches (rounded up)
 - **`GROUPS_PER_FINALIZE_BATCH = 16`**: 34 eval groups / 16 = 3 finalize txs
-- **Total: 1 setup + 11 continue + 3 finalize = 15 transactions**
+- **Total: 1 setup + 15 continue + 3 finalize = 19 transactions**
 
-Gas per transaction, measured for the phase1a fixture as real transactions on Anvil: start 8.6M, continue 18.6–31.7M, finalize 14.7–27.7M. Two of the eleven continue transactions (31.4M and 31.7M) are over a 30M block gas limit. An optional cleanup transaction uses 1.8M.
+Gas per transaction, measured for the phase1a fixture as real transactions on Anvil: start 8.6M, continue 15.9–27.2M, finalize 14.7–27.7M. Every transaction is under a 30M block gas limit (with `LAYERS_PER_BATCH = 8`, two continue transactions were over it). An optional cleanup transaction uses 1.8M.
 
 ### 3. Stylus WASM Verifier (Arbitrum)
 

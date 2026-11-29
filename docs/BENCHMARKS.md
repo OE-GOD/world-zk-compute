@@ -69,7 +69,7 @@ verification to ~630ms.
 | Verification Path | Gas | Target Chain |
 |---|---|---|
 | Direct GKR (Solidity) | ~254M | L2 (exceeds L1 limit) |
-| Multi-tx batch | ~17-28M/tx | L1 (15 txs) |
+| Multi-tx batch | 8.6-27.7M/tx (measured, Anvil) | L1 (19 txs + optional cleanup) |
 | Stylus WASM | ~5-25M | Arbitrum |
 | Stylus + Groth16 | ~3-6M | Arbitrum |
 

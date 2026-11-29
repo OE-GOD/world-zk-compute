@@ -13,7 +13,7 @@ import "../src/remainder/GKRDAGVerifier.sol";
 ///     --rpc-url http://localhost:8545 -vvv --broadcast --gas-limit 500000000
 ///   Requires: DEPLOYER_KEY env var, fixture at test/fixtures/dag_groth16_e2e_fixture.json
 contract RemainderDAGBatchE2E is Script {
-    uint256 constant LAYERS_PER_BATCH = 8;
+    uint256 constant LAYERS_PER_BATCH = 6;
 
     struct Fixture {
         bytes innerProof;

@@ -3,18 +3,18 @@
 This document describes the security model for multi-transaction DAG batch verification
 in the `RemainderVerifier` / `DAGBatchVerifier` contracts. The batch verifier splits a
 single GKR DAG verification (about 198M gas for the phase1a fixture, `eth_estimateGas` on
-Anvil) into 15 sequential transactions. It was tuned for a 30M block gas limit; measured as
-real transactions on Anvil, two of the 15 are above it (31.4M and 31.7M gas).
+Anvil) into 19 sequential transactions. It is tuned for a 30M block gas limit; measured as
+real transactions on Anvil, all 19 are under it (largest 27.7M gas).
 
 ## Overview
 
 The batch verification pipeline consists of three phases:
 
 1. **Start** (1 tx, 8.6M gas measured): Decode proof, initialize transcript, squeeze output challenges, store initial session state.
-2. **Continue** (11 txs, 18.6-31.7M gas each measured): Process 8 compute layers per transaction via GKR sumcheck verification.
+2. **Continue** (15 txs, 15.9-27.2M gas each measured): Process up to 6 compute layers per transaction via GKR sumcheck verification.
 3. **Finalize** (3 txs, 14.7-27.7M gas each measured): Verify committed input evaluations and public input claims, 16 eval groups per transaction.
 
-Total: 15 transactions for the 88-layer XGBoost sample circuit.
+Total: 19 transactions (plus an optional cleanup) for the 88-layer XGBoost sample circuit.
 
 ---
 
@@ -85,7 +85,7 @@ fixture, `eth_estimateGas` on Anvil), requiring the work to be split across mult
 
 | Constant | Value | Rationale |
 |---|---|---|
-| `LAYERS_PER_BATCH` | 8 | 88 layers / 8 = 11 batches. Per-batch gas, measured: 18.6-31.7M (two batches above 30M: 31.4M and 31.7M). |
+| `LAYERS_PER_BATCH` | 6 | 88 layers / 6 = 15 batches (rounded up). Per-batch gas, measured: 15.9-27.2M (all under 30M). At 8, two continue steps measured 31.4M and 31.7M on Anvil; at 7, one measured 30.9M in `test_dag_batch_gas_per_batch`. |
 | `GROUPS_PER_FINALIZE_BATCH` | 16 | 34 groups / 16 = 3 finalize txs. Per-finalize gas, measured: 14.7-27.7M (all under 30M). |
 
 ### Gas Profile (88-layer XGBoost Circuit)
@@ -95,7 +95,7 @@ Measured for the phase1a fixture as real transactions on a local Anvil chain (ga
 | Phase | Gas Range | Notes |
 |---|---|---|
 | Start | 8.6M | Proof decoding + transcript init + output challenge squeeze |
-| Continue (per batch) | 18.6-31.7M | Varies by layer complexity (num_vars 0-5); the 7th and 8th batches use 31.4M and 31.7M |
+| Continue (per batch) | 15.9-27.2M | Varies by layer complexity (num_vars 0-5); the heaviest is the 11th batch (27.2M) |
 | Finalize (per batch) | 14.7-27.7M | Varies by group size and claim count (27.7M, 27.7M, 14.7M) |
 | Cleanup | 1.8M | After the gas refund for zeroing storage slots |
 
@@ -226,7 +226,7 @@ blocks.
 |---|---|
 | Authentication | `session.verifier == msg.sender` check on every operation |
 | Ordering | `nextBatchIdx` counter enforces sequential processing |
-| Gas safety | Constants tuned for a 30M block gas limit; measured, two of the eleven continue batches exceed it (31.4M and 31.7M) |
+| Gas safety | Constants tuned for a 30M block gas limit; measured, every step of the phase1a fixture is under it (largest 27.7M) |
 | Replay prevention | Session ID includes `block.number` |
 | Namespace isolation | Session ID includes `msg.sender` |
 | Transcript integrity | Poseidon sponge state persisted and verified across batches |

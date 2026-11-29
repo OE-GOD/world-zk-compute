@@ -533,7 +533,7 @@ contract IntegrationE2E_BatchTest is IntegrationFixtureBase {
             remainderVerifier.getDAGBatchSession(sessionId);
         assertEq(storedHash, circuitHash);
         assertEq(nextBatch, 0, "start is setup-only, no compute");
-        assertEq(totalBatches, 11, "88 layers / 8 per batch = 11");
+        assertEq(totalBatches, 15, "88 layers / 6 per batch = 15 (ceil)");
         assertFalse(finalized);
 
         // Continue all compute batches

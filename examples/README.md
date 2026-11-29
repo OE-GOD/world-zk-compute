@@ -154,7 +154,7 @@ XGBoost decision tree inference proved with the Remainder GKR+Hyrax proof system
 |------|-----|-------------|
 | Direct GKR | ~7.6M | 1 |
 | DAG Direct | ~213M | 1 |
-| DAG Batch | ~13-28M/tx | 15 |
+| DAG Batch | 8.6-27.7M/tx (measured) | 19 |
 | DAG Groth16 | ~252M | 1 |
 
 ```bash

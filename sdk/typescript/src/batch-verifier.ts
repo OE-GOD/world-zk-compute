@@ -23,7 +23,7 @@ import type {
   ProgressEvent,
 } from './batch-verifier-types';
 
-const LAYERS_PER_BATCH = 8;
+const LAYERS_PER_BATCH = 6;
 const GROUPS_PER_FINALIZE_BATCH = 16;
 const DEFAULT_GAS_LIMIT = 30_000_000n;
 const DEFAULT_MAX_RETRIES = 3;
