@@ -427,6 +427,8 @@ fn test_printed_error_of_a_failed_command_omits_the_url_path() {
     // Port 1 on localhost refuses the connection.
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_tee-operator"))
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .env("OPERATOR_PRIVATE_KEY", format!("0x{}", "1".repeat(64)))
         .env(
             "TEE_VERIFIER_ADDRESS",
@@ -451,6 +453,8 @@ fn test_printed_validation_error_names_the_allowed_schemes() {
     let dir = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_tee-operator"))
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .env("OPERATOR_PRIVATE_KEY", format!("0x{}", "1".repeat(64)))
         .env(
             "TEE_VERIFIER_ADDRESS",
@@ -480,6 +484,8 @@ fn test_websocket_rpc_url_is_refused() {
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_tee-operator"))
             .env_clear()
+            // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("OPERATOR_PRIVATE_KEY", format!("0x{}", "1".repeat(64)))
             .env(
                 "TEE_VERIFIER_ADDRESS",
@@ -620,6 +626,8 @@ async fn test_dry_run_register_prints_that_nothing_was_sent() {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_tee-operator"));
         command
             .env_clear()
+            // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .env("OPERATOR_PRIVATE_KEY", format!("0x{}", "1".repeat(64)))
             .env(
                 "TEE_VERIFIER_ADDRESS",
@@ -658,6 +666,8 @@ async fn run_submit(
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_tee-operator"));
     command
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .env("OPERATOR_PRIVATE_KEY", format!("0x{}", "1".repeat(64)))
         .env(
             "TEE_VERIFIER_ADDRESS",

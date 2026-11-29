@@ -16,6 +16,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn spawn_service(dir: &std::path::Path, vars: &[(&str, &OsStr)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_proof-registry"))
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .env("PORT", "0")
         .envs(vars.iter().copied())
         .current_dir(dir)

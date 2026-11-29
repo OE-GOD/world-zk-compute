@@ -12,6 +12,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn run_service(vars: &[(&str, &str)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_zkml-verifier-service"))
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .envs(vars.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
