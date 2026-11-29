@@ -17,10 +17,14 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn run<S: AsRef<OsStr>>(args: &[S]) -> (Output, usize) {
     let deadline = Instant::now() + TIMEOUT;
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tee-indexer"))
-        .args(args)
-        .env_clear()
-        .env("PORT", "not-a-port")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tee-indexer"));
+    command.args(args).env_clear().env("PORT", "not-a-port");
+    // A coverage build writes its profile where LLVM_PROFILE_FILE says, and
+    // into the working directory without it.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = command
         .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

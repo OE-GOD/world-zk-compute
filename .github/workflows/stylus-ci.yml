@@ -23,7 +23,8 @@ env:
 jobs:
   stylus:
     name: Stylus GKR Verifier
-    runs-on: ubuntu-latest
+    # binaryen is not packaged for Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:

@@ -6,7 +6,10 @@ parsed arguments. The verifier is mocked, so no RPC call is made.
 """
 
 import argparse
-from unittest.mock import MagicMock, call, patch
+# mock.call, not a module-level `call`: with it in this module's namespace,
+# pytest's collection here took about 17 GB of memory.
+from unittest import mock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -393,7 +396,7 @@ class TestMainDispatch:
             "--stake", "123",
         ])
         assert verifier.method_calls == [
-            call.submit_result(
+            mock.call.submit_result(
                 model_hash="0x" + "aa" * 32,
                 input_hash="0x" + "bb" * 32,
                 result="0xbeef",
@@ -408,19 +411,19 @@ class TestMainDispatch:
         _main_without_exit(WRITE_GLOBALS + [
             "challenge", "--result-id", RESULT_ID, "--bond", "456",
         ])
-        assert verifier.method_calls == [call.challenge(result_id=RESULT_ID, bond_wei=456)]
+        assert verifier.method_calls == [mock.call.challenge(result_id=RESULT_ID, bond_wei=456)]
         assert capsys.readouterr().out == "Challenge tx: 0xc1\n"
 
     def test_finalize(self, verifier, capsys):
         verifier.finalize.return_value = "0xf1"
         _main_without_exit(WRITE_GLOBALS + ["finalize", "--result-id", RESULT_ID])
-        assert verifier.method_calls == [call.finalize(result_id=RESULT_ID)]
+        assert verifier.method_calls == [mock.call.finalize(result_id=RESULT_ID)]
         assert capsys.readouterr().out == "Finalize tx: 0xf1\n"
 
     def test_status(self, verifier, capsys):
         verifier.get_result.return_value = _ml_result()
         _main_without_exit(READ_GLOBALS + ["status", "--result-id", RESULT_ID])
-        assert verifier.method_calls == [call.get_result(result_id=RESULT_ID)]
+        assert verifier.method_calls == [mock.call.get_result(result_id=RESULT_ID)]
         out = capsys.readouterr().out
         assert f"Submitter:          {'0x' + '55' * 20}\n" in out
         assert "Result:             0xbeef\n" in out
@@ -429,7 +432,7 @@ class TestMainDispatch:
     def test_is_valid(self, verifier, capsys):
         verifier.is_result_valid.return_value = False
         _main_without_exit(READ_GLOBALS + ["is-valid", "--result-id", RESULT_ID])
-        assert verifier.method_calls == [call.is_result_valid(result_id=RESULT_ID)]
+        assert verifier.method_calls == [mock.call.is_result_valid(result_id=RESULT_ID)]
         assert capsys.readouterr().out == "false\n"
 
     def test_watch(self, capsys):
@@ -446,10 +449,10 @@ class TestMainDispatch:
             ])
         make_verifier.assert_not_called()
         assert watcher.poll_events.call_args_list == [
-            call(from_block=12, to_block="latest"),
-            call(from_block=15, to_block="latest"),
+            mock.call(from_block=12, to_block="latest"),
+            mock.call(from_block=15, to_block="latest"),
         ]
-        assert mock_sleep.call_args_list == [call(0.5), call(0.5)]
+        assert mock_sleep.call_args_list == [mock.call(0.5), mock.call(0.5)]
         assert "Watching events from block 12 (interval=0.5s)" in capsys.readouterr().out
 
 

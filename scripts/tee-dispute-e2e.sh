@@ -217,11 +217,6 @@ import json
 d = json.load(open('test/fixtures/phase1a_dag_fixture.json'))
 print(d['proof_hex'])
 ")
-PUBLIC_INPUTS_HEX=$(python3 -c "
-import json
-d = json.load(open('test/fixtures/phase1a_dag_fixture.json'))
-print(d['public_inputs_hex'])
-")
 GENS_HEX=$(python3 -c "
 import json
 d = json.load(open('test/fixtures/phase1a_dag_fixture.json'))
@@ -237,11 +232,11 @@ CHALLENGER_BAL_BEFORE=$(cast balance "$CHALLENGER_ADDR" --rpc-url "$RPC_URL")
 
 # Call resolveDispute — this triggers verifyDAGProof (>254M gas)
 log "  Calling resolveDispute (this may take a while — ZK verification ~254M gas)..."
-cast send "$TEE_VERIFIER" \
-    "resolveDispute(bytes32,bytes,bytes32,bytes,bytes)" \
-    "$RESULT_ID" "$PROOF_HEX" "$CIRCUIT_HASH" "$PUBLIC_INPUTS_HEX" "$GENS_HEX" \
-    --gas-limit 500000000 \
-    --rpc-url "$RPC_URL" --private-key "$ADMIN_KEY" > /dev/null
+# The script reads the fixture itself: Linux refuses a command-line argument longer
+# than 128 KB, and the proof hex is longer, so cast send cannot take it.
+DEPLOYER_KEY="$ADMIN_KEY" TEE_VERIFIER="$TEE_VERIFIER" RESULT_ID="$RESULT_ID" \
+    forge script script/ResolveDisputeFromFixture.s.sol:ResolveDisputeFromFixture \
+    --rpc-url "$RPC_URL" --broadcast --gas-limit 500000000 > /dev/null
 
 ok "resolveDispute() completed"
 
