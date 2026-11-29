@@ -83,11 +83,23 @@ pub fn run_migrations_sqlite(conn: &rusqlite::Connection) -> anyhow::Result<()> 
 // PostgreSQL
 // ---------------------------------------------------------------------------
 
+/// Advisory lock key for [`run_migrations_pg`] (any fixed value works).
+#[cfg(feature = "postgres")]
+const PG_MIGRATIONS_LOCK_KEY: i64 = 0x7a6b_6d6c_0002;
+
 /// Run all pending migrations against a PostgreSQL pool.
 ///
 /// Requires the `postgres` feature to be enabled.
 #[cfg(feature = "postgres")]
 pub async fn run_migrations_pg(pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    // One transaction holding an advisory lock, so two indexers starting at
+    // once cannot both find a migration unapplied and both apply it.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(PG_MIGRATIONS_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _migrations (
             id         INTEGER PRIMARY KEY,
@@ -95,11 +107,11 @@ pub async fn run_migrations_pg(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     let applied: Vec<i64> = sqlx::query_scalar("SELECT id FROM _migrations ORDER BY id")
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
 
     for migration in MIGRATIONS {
@@ -110,15 +122,16 @@ pub async fn run_migrations_pg(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             "applying migration {} ({}) [postgres]",
             migration.id, migration.name
         );
-        sqlx::query(migration.up_sql).execute(pool).await?;
+        sqlx::query(migration.up_sql).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO _migrations (id, name) VALUES ($1, $2)")
             .bind(migration.id)
             .bind(migration.name)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
         info!("migration {} applied successfully", migration.id);
     }
 
+    tx.commit().await?;
     Ok(())
 }
 

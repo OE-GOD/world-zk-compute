@@ -211,6 +211,9 @@ impl PgStorageConfig {
     }
 }
 
+/// Advisory lock key for `PgStorage::init_tables` (any fixed value works).
+const INIT_TABLES_LOCK_KEY: i64 = 0x7a6b_6d6c_0001;
+
 impl PgStorage {
     /// Create a new `PgStorage` connected to the given `database_url`.
     ///
@@ -269,6 +272,15 @@ impl PgStorage {
     /// (events + sync_state) and the results/indexer_state tables needed by
     /// the Storage trait.
     async fn init_tables(&self) -> anyhow::Result<()> {
+        // One transaction holding an advisory lock: two processes running
+        // `CREATE TABLE IF NOT EXISTS` on one database at once can both find a
+        // table missing, and then one of them fails. The lock makes them take turns.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(INIT_TABLES_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
         // Events table (from migration 001_init.sql)
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS events (
@@ -283,7 +295,7 @@ impl PgStorage {
                 UNIQUE(tx_hash, log_index)
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         for ddl in &[
@@ -291,7 +303,7 @@ impl PgStorage {
             "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
             "CREATE INDEX IF NOT EXISTS idx_events_result_id ON events(result_id)",
         ] {
-            sqlx::query(ddl).execute(&self.pool).await?;
+            sqlx::query(ddl).execute(&mut *tx).await?;
         }
 
         // Sync state table
@@ -302,11 +314,11 @@ impl PgStorage {
                 updated_at TIMESTAMPTZ DEFAULT NOW()
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query("INSERT INTO sync_state (id, last_block) VALUES (1, 0) ON CONFLICT DO NOTHING")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         // Results table (Storage trait)
@@ -323,7 +335,7 @@ impl PgStorage {
                 challenger TEXT
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Indexer state table (Storage trait)
@@ -333,9 +345,10 @@ impl PgStorage {
                 value TEXT NOT NULL
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(())
     }
 
