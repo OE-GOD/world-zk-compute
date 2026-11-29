@@ -162,8 +162,9 @@ depending on hardware. For an XGBoost model with a ~2-4s total prove time, this 
 
 ```bash
 # Start warm prover
-cargo run --release -p xgboost-remainder -- \
-  --model models/sample_model.json --serve --port 8080
+cd examples/xgboost-remainder
+cargo run --release -- \
+  --model sample_model.json --serve --port 8080
 
 # Cold request (first proof -- includes any lazy init)
 time curl -s -X POST localhost:8080/prove/bundle \

@@ -3,6 +3,8 @@ name = "xgboost-remainder"
 version = "0.1.0"
 edition = "2021"
 description = "XGBoost decision tree inference proved with Remainder (GKR+Hyrax)"
+# The crate has many helper binaries; plain `cargo run` (README, docs) runs the prover CLI.
+default-run = "xgboost-remainder"
 
 [lib]
 name = "xgboost_remainder"
