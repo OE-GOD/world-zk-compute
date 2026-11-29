@@ -6,6 +6,7 @@ parsed arguments. The verifier is mocked, so no RPC call is made.
 """
 
 import argparse
+
 # mock.call, not a module-level `call`: with it in this module's namespace,
 # pytest's collection here took about 17 GB of memory.
 from unittest import mock
