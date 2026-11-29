@@ -79,7 +79,7 @@ Finalize: requires nextBatchIdx == totalBatches (all compute batches done)
 ### Design Constraint
 
 Ethereum's block gas limit is 30M. The full DAG verification costs about 198M gas (phase1a
-fixture, `eth_estimateGas` on Anvil), requiring the work to be split across multiple transactions.
+fixture, `eth_estimateGas` on Anvil), requiring the work to be split across multiple transactions. Ethereum mainnet also caps a single transaction at 16,777,216 gas (EIP-7825, since the Fusaka upgrade), and most batch steps are above that, so the batch path does not fit mainnet either.
 
 ### Constant Tuning
 

@@ -117,7 +117,7 @@ docs/                   Full documentation
 |-------------------|----------|-------------|----------|
 | REST API | Free | N/A | Off-chain audit, compliance |
 | Stylus + Groth16 Hybrid | ~3-6M gas | 1 | On-chain dispute (Arbitrum) |
-| Multi-tx Batch | <30M gas/tx | 19 | On-chain dispute (Ethereum L1) |
+| Multi-tx Batch | <30M gas/tx | 19 | On-chain dispute; over the 16.8M per-tx cap of Ethereum mainnet |
 | Direct GKR+Hyrax | ~254M gas | 1 | High-gas-limit chains |
 
 ## Supported Models
