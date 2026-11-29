@@ -298,7 +298,7 @@ func (c DAGCircuitConfig) DAGExpectedPublicInputCount() int {
 
 	for g := 0; g < c.NumInputGroups; g++ {
 		total += c.InputGroupNumClaims[g] // rlcCoeffs
-		total += 1                         // podpChallenge
+		total += 1                        // podpChallenge
 		total += c.InputGroupLHalfLen[g]  // lBindings
 		total += c.InputGroupRHalfLen[g]  // rBindings
 	}
