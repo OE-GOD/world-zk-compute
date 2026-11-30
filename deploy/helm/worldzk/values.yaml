@@ -377,6 +377,8 @@ secrets:
   enclavePrivateKey: ""
   # -- TEE verifier contract address (can also be set via global.contractAddress)
   teeVerifierAddress: ""
+  # -- Postgres connection URL for the indexer (stored as DATABASE_URL; read when indexer.postgres.enabled)
+  databaseUrl: ""
 
 # -- Service account configuration
 serviceAccount:
