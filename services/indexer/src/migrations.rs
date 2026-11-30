@@ -110,7 +110,8 @@ pub async fn run_migrations_pg(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     .execute(&mut *tx)
     .await?;
 
-    let applied: Vec<i64> = sqlx::query_scalar("SELECT id FROM _migrations ORDER BY id")
+    // `id` is INTEGER (int4); cast so it decodes as i64.
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT id::BIGINT FROM _migrations ORDER BY id")
         .fetch_all(&mut *tx)
         .await?;
 
@@ -122,7 +123,9 @@ pub async fn run_migrations_pg(pool: &sqlx::PgPool) -> anyhow::Result<()> {
             "applying migration {} ({}) [postgres]",
             migration.id, migration.name
         );
-        sqlx::query(migration.up_sql).execute(&mut *tx).await?;
+        // A migration file holds several statements; a prepared statement (sqlx::query)
+        // may hold only one, so send it as a simple query.
+        sqlx::raw_sql(migration.up_sql).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO _migrations (id, name) VALUES ($1, $2)")
             .bind(migration.id)
             .bind(migration.name)

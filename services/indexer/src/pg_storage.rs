@@ -352,16 +352,6 @@ impl PgStorage {
         Ok(())
     }
 
-    /// Run the initial migration from the SQL file. This is a convenience
-    /// method for deployments that want to auto-migrate without running the
-    /// SQL file manually.
-    pub async fn run_migrations(&self) -> anyhow::Result<()> {
-        sqlx::query(include_str!("../migrations/001_init.sql"))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Read the last indexed block from the database and cache it.
     async fn hydrate_last_indexed_block(&self) -> anyhow::Result<()> {
         let row: Option<(String,)> =
@@ -1218,6 +1208,33 @@ mod tests {
     //   DATABASE_URL=postgres://user:pass@localhost/indexer_test \
     //     cargo test --package tee-indexer pg_storage -- --ignored
     // -----------------------------------------------------------------------
+
+    /// The startup path `main` takes: PgStorage, then the migrations. The first run applies
+    /// migration 1 (several statements in one file); the second reads the applied ids back.
+    #[tokio::test]
+    #[ignore = "requires a running PostgreSQL instance (set DATABASE_URL)"]
+    async fn test_pg_migrations_apply_then_skip() {
+        let url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be set for PG integration tests");
+        let pg = PgStorage::new(&url).await.unwrap();
+        sqlx::query("DROP TABLE IF EXISTS _migrations")
+            .execute(pg.pool())
+            .await
+            .unwrap();
+
+        super::super::migrations::run_migrations_pg(pg.pool())
+            .await
+            .unwrap();
+        super::super::migrations::run_migrations_pg(pg.pool())
+            .await
+            .unwrap();
+
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id::BIGINT FROM _migrations")
+            .fetch_all(pg.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![1]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a running PostgreSQL instance (set DATABASE_URL)"]
