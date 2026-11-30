@@ -39,6 +39,19 @@ pub struct Config {
     pub trusted_proxies: rate_limit::TrustedProxyConfig,
 }
 
+/// Parse `RATE_LIMIT_PER_IP` (default 100). Zero is refused: it would make
+/// the limiter reject every request.
+fn parse_rate_limit_per_ip(raw: Option<&str>) -> anyhow::Result<u32> {
+    let value: u32 = raw
+        .unwrap_or("100")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid RATE_LIMIT_PER_IP"))?;
+    if value == 0 {
+        anyhow::bail!("RATE_LIMIT_PER_IP must be at least 1 (0 would reject every request)");
+    }
+    Ok(value)
+}
+
 impl Config {
     /// Validate the loaded configuration. Warns if critical env vars are using
     /// defaults (which are unsuitable for production). Returns an error if any
@@ -101,10 +114,8 @@ impl Config {
             .unwrap_or_else(|_| "12".to_string())
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid POLL_INTERVAL_SECS"))?;
-        let rate_limit_per_ip: u32 = std::env::var("RATE_LIMIT_PER_IP")
-            .unwrap_or_else(|_| "100".to_string())
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid RATE_LIMIT_PER_IP"))?;
+        let rate_limit_per_ip =
+            parse_rate_limit_per_ip(std::env::var("RATE_LIMIT_PER_IP").ok().as_deref())?;
         let trusted_proxies = std::env::var("TRUSTED_PROXIES")
             .ok()
             .map(|s| rate_limit::TrustedProxyConfig::from_env_str(&s))
@@ -1160,6 +1171,15 @@ mod tests {
         topic_result_finalized, topic_result_submitted,
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn test_parse_rate_limit_per_ip_rejects_zero() {
+        assert_eq!(parse_rate_limit_per_ip(None).unwrap(), 100);
+        assert_eq!(parse_rate_limit_per_ip(Some("1")).unwrap(), 1);
+        assert!(parse_rate_limit_per_ip(Some("abc")).is_err());
+        let err = parse_rate_limit_per_ip(Some("0")).unwrap_err();
+        assert!(err.to_string().contains("at least 1"), "{err}");
+    }
 
     fn test_storage() -> Arc<dyn Storage> {
         Arc::new(SqliteStorage::open_in_memory().unwrap())

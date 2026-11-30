@@ -134,9 +134,12 @@ impl RateLimitState {
         let limit = self.config.max_requests;
 
         if timestamps.len() >= limit as usize {
-            // Calculate retry-after: time until the oldest entry in the window expires
-            let oldest = timestamps[0];
-            let reset_secs = (oldest + self.config.window).duration_since(now).as_secs() + 1;
+            // Calculate retry-after: time until the oldest entry in the window
+            // expires. With a limit of 0 there is no entry; use the window.
+            let reset_secs = match timestamps.first() {
+                Some(oldest) => (*oldest + self.config.window).duration_since(now).as_secs() + 1,
+                None => self.config.window.as_secs(),
+            };
             Err(RateLimitInfo {
                 limit,
                 remaining: 0,
@@ -401,6 +404,22 @@ where
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_zero_limit_rejects_without_panic() {
+        let state = RateLimitState::new(
+            RateLimitConfig {
+                max_requests: 0,
+                window: Duration::from_secs(60),
+            },
+            TrustedProxyConfig::default(),
+        );
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let info = state.check(ip).unwrap_err();
+        assert_eq!(info.limit, 0);
+        assert_eq!(info.remaining, 0);
+        assert_eq!(info.reset_secs, 60);
+    }
 
     #[test]
     fn test_allows_requests_under_limit() {

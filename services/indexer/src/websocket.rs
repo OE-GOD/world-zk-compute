@@ -44,7 +44,29 @@
 //!
 //! The server keeps the last [`DEFAULT_EVENT_BUFFER_SIZE`] events in memory.
 //! On receiving a `since_id`, all buffered events with `sequence_id > since_id`
-//! are replayed before switching to live streaming.
+//! are replayed before switching to live streaming. A replay skips events
+//! already sent on the connection, so resubscribing with a wider filter and an
+//! older `since_id` backfills only what the client has not seen. Live events
+//! at or below the last `since_id` are not sent (the client says it has them),
+//! so send the cursor from before the narrower filter when widening it. Ids
+//! restart at 1 when the service restarts; a `since_id` above the newest id is
+//! treated as the newest id.
+//!
+//! # Gaps
+//!
+//! When the client misses events -- it fell behind the live stream, or its
+//! `since_id` is older than the replay buffer -- the server sends
+//!
+//! ```json
+//! {"event_type": "Gap", "data": {"missed": 42}}
+//! ```
+//!
+//! This message has no `sequence_id`; `missed` is the number of sequence ids
+//! skipped (an upper bound on the events this client would have received).
+//! A client that needs every event should re-sync from the REST API.
+//!
+//! A send that does not complete within [`SEND_TIMEOUT`] (a client that
+//! stopped reading) disconnects the client.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -86,6 +108,22 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum time to wait for a pong response after sending a ping.
 /// If no pong arrives within this window, the connection is dropped.
 const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum time a single send to a client may take. A client that stops
+/// reading fills its socket buffers; after this long it is disconnected so it
+/// cannot hold a connection slot (and its task) forever.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `event_type` of the message telling a client it missed events.
+pub const GAP_EVENT_TYPE: &str = "Gap";
+
+/// The message telling a client that `missed` sequence ids were skipped.
+fn gap_event(missed: u64) -> WsEvent {
+    WsEvent {
+        event_type: GAP_EVENT_TYPE.to_string(),
+        data: serde_json::json!({ "missed": missed }),
+    }
+}
 
 /// Internal state tracking for heartbeat pong checks.
 enum HeartbeatState {
@@ -193,6 +231,55 @@ impl SubscribeFilter {
 // EventBroadcaster
 // ---------------------------------------------------------------------------
 
+/// Per-connection duplicate suppression.
+///
+/// An event can reach a connection twice: once from a replay and once from
+/// the live queue, or from two replays. `sent` holds the ids already sent; an
+/// id can only come back from the replay buffer or the live queue, so keeping
+/// the newest buffer + channel capacity ids is enough. `cursor` is the last
+/// `since_id` the client gave: it already has every event at or below it.
+struct Dedup {
+    sent: std::collections::BTreeSet<u64>,
+    cap: usize,
+    cursor: u64,
+}
+
+impl Dedup {
+    fn new(cap: usize) -> Self {
+        Self {
+            sent: std::collections::BTreeSet::new(),
+            cap: cap.max(1),
+            cursor: 0,
+        }
+    }
+
+    /// A replay from `since_id` is starting; `newest` is the highest id
+    /// assigned so far. A cursor above it (ids restart at 1 when the service
+    /// restarts) would hide every new live event, so it is capped.
+    fn start_replay(&mut self, since_id: u64, newest: u64) {
+        self.cursor = since_id.min(newest);
+    }
+
+    /// Whether a replayed event should be skipped (before the filter).
+    fn skip_replayed(&self, id: u64) -> bool {
+        self.sent.contains(&id)
+    }
+
+    /// Whether a live event should be skipped (before the filter). A live
+    /// event a replay saw but filtered out is not skipped: the filter may
+    /// have widened since.
+    fn skip_live(&self, id: u64) -> bool {
+        id <= self.cursor || self.sent.contains(&id)
+    }
+
+    fn record_sent(&mut self, id: u64) {
+        self.sent.insert(id);
+        while self.sent.len() > self.cap {
+            self.sent.pop_first();
+        }
+    }
+}
+
 /// Central hub that distributes [`SequencedEvent`]s to all connected WebSocket
 /// clients via a [`tokio::sync::broadcast`] channel.
 ///
@@ -207,6 +294,8 @@ pub struct EventBroadcaster {
     event_buffer: RwLock<VecDeque<SequencedEvent>>,
     /// Maximum number of events to keep in the replay buffer.
     buffer_capacity: usize,
+    /// Capacity of the live broadcast channel.
+    channel_capacity: usize,
     /// Number of currently active WebSocket connections.
     active_connections: AtomicUsize,
     /// Maximum allowed concurrent connections.
@@ -215,6 +304,8 @@ pub struct EventBroadcaster {
     per_ip_connections: Mutex<HashMap<IpAddr, usize>>,
     /// Maximum connections allowed from a single IP address.
     max_per_ip: usize,
+    /// Maximum time one send to a client may take before it is dropped.
+    send_timeout: Duration,
 }
 
 impl EventBroadcaster {
@@ -238,10 +329,12 @@ impl EventBroadcaster {
             next_sequence_id: AtomicU64::new(1),
             event_buffer: RwLock::new(VecDeque::with_capacity(DEFAULT_EVENT_BUFFER_SIZE)),
             buffer_capacity: DEFAULT_EVENT_BUFFER_SIZE,
+            channel_capacity: capacity,
             active_connections: AtomicUsize::new(0),
             max_connections,
             per_ip_connections: Mutex::new(HashMap::new()),
             max_per_ip,
+            send_timeout: SEND_TIMEOUT,
         }
     }
 
@@ -253,10 +346,12 @@ impl EventBroadcaster {
             next_sequence_id: AtomicU64::new(1),
             event_buffer: RwLock::new(VecDeque::with_capacity(DEFAULT_EVENT_BUFFER_SIZE)),
             buffer_capacity: DEFAULT_EVENT_BUFFER_SIZE,
+            channel_capacity: capacity,
             active_connections: AtomicUsize::new(0),
             max_connections,
             per_ip_connections: Mutex::new(HashMap::new()),
             max_per_ip: DEFAULT_MAX_WS_PER_IP,
+            send_timeout: SEND_TIMEOUT,
         }
     }
 
@@ -272,11 +367,20 @@ impl EventBroadcaster {
             next_sequence_id: AtomicU64::new(1),
             event_buffer: RwLock::new(VecDeque::with_capacity(buffer_size)),
             buffer_capacity: buffer_size,
+            channel_capacity: capacity,
             active_connections: AtomicUsize::new(0),
             max_connections,
             per_ip_connections: Mutex::new(HashMap::new()),
             max_per_ip: DEFAULT_MAX_WS_PER_IP,
+            send_timeout: SEND_TIMEOUT,
         }
+    }
+
+    /// Use a different per-send timeout (for testing).
+    #[cfg(test)]
+    fn with_send_timeout(mut self, send_timeout: Duration) -> Self {
+        self.send_timeout = send_timeout;
+        self
     }
 
     /// Broadcast an event to all connected clients.
@@ -287,16 +391,17 @@ impl EventBroadcaster {
     /// Returns the number of receivers that received the event. Returns 0 if
     /// there are no active subscribers (this is not an error).
     pub fn broadcast(&self, event: WsEvent) -> usize {
+        // Assign the id, buffer and send under one lock, so the channel and
+        // the buffer carry events in sequence-id order (clients skip ids they
+        // have already been sent).
+        let mut buf = self.event_buffer.write().unwrap_or_else(|e| e.into_inner());
         let seq_id = self.next_sequence_id.fetch_add(1, Ordering::SeqCst);
         let sequenced = SequencedEvent::from_ws_event(event, seq_id);
 
-        // Store in replay buffer
-        if let Ok(mut buf) = self.event_buffer.write() {
-            if buf.len() >= self.buffer_capacity {
-                buf.pop_front();
-            }
-            buf.push_back(sequenced.clone());
+        if buf.len() >= self.buffer_capacity {
+            buf.pop_front();
         }
+        buf.push_back(sequenced.clone());
 
         self.sender.send(sequenced).unwrap_or_default()
     }
@@ -492,20 +597,24 @@ async fn handle_ws_connection(
     let mut filter: Option<HashSet<String>> = None;
     let mut heartbeat_state = HeartbeatState::Idle;
     let mut heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
+    let send_timeout = broadcaster.send_timeout;
+    // tokio rounds the channel capacity up to a power of two.
+    let mut dedup =
+        Dedup::new(broadcaster.buffer_capacity + broadcaster.channel_capacity.next_power_of_two());
 
     info!(
         "WebSocket client connected (active: {})",
         broadcaster.active_connections()
     );
 
-    loop {
+    'conn: loop {
         tokio::select! {
             // --- Heartbeat timer ---
             _ = tokio::time::sleep_until(heartbeat_deadline) => {
                 match heartbeat_state {
                     HeartbeatState::Idle => {
                         // Time to send a ping
-                        if ws_sender.send(Message::Ping(vec![])).await.is_err() {
+                        if !send_timed(&mut ws_sender, Message::Ping(vec![]), send_timeout).await {
                             break;
                         }
                         heartbeat_state = HeartbeatState::WaitingForPong;
@@ -523,25 +632,25 @@ async fn handle_ws_connection(
             result = event_rx.recv() => {
                 match result {
                     Ok(event) => {
+                        if dedup.skip_live(event.sequence_id) {
+                            continue;
+                        }
                         // Apply subscription filter
                         if let Some(ref allowed) = filter {
                             if !allowed.contains(&event.event_type) {
                                 continue;
                             }
                         }
-                        match serde_json::to_string(&event) {
-                            Ok(json) => {
-                                if ws_sender.send(Message::Text(json)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Failed to serialize event: {}", e);
-                            }
+                        if !send_json(&mut ws_sender, &event, send_timeout).await {
+                            break;
                         }
+                        dedup.record_sent(event.sequence_id);
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!("WebSocket client lagged, skipped {} events", n);
+                        if !send_json(&mut ws_sender, &gap_event(n), send_timeout).await {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         debug!("Broadcast channel closed");
@@ -570,29 +679,41 @@ async fn handle_ws_connection(
 
                                 // Replay buffered events if since_id is provided
                                 if let Some(since_id) = sub.since_id {
-                                    let missed = broadcaster.events_since(since_id);
+                                    let from = since_id;
+                                    dedup.start_replay(
+                                        since_id,
+                                        broadcaster.current_sequence_id().saturating_sub(1),
+                                    );
+                                    let missed: Vec<SequencedEvent> = broadcaster
+                                        .events_since(from);
                                     debug!(
                                         "Replaying {} buffered events since sequence_id {}",
                                         missed.len(),
-                                        since_id
+                                        from
                                     );
+                                    // Events after the cursor already evicted from the buffer.
+                                    if let Some(first) = missed.first() {
+                                        if first.sequence_id > from + 1 {
+                                            let gap = gap_event(first.sequence_id - from - 1);
+                                            if !send_json(&mut ws_sender, &gap, send_timeout).await {
+                                                break 'conn;
+                                            }
+                                        }
+                                    }
                                     for event in missed {
+                                        if dedup.skip_replayed(event.sequence_id) {
+                                            continue;
+                                        }
                                         // Apply filter to replayed events too
                                         if let Some(ref allowed) = filter {
                                             if !allowed.contains(&event.event_type) {
                                                 continue;
                                             }
                                         }
-                                        match serde_json::to_string(&event) {
-                                            Ok(json) => {
-                                                if ws_sender.send(Message::Text(json)).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                warn!("Failed to serialize replayed event: {}", e);
-                                            }
+                                        if !send_json(&mut ws_sender, &event, send_timeout).await {
+                                            break 'conn;
                                         }
+                                        dedup.record_sent(event.sequence_id);
                                     }
                                 }
                             }
@@ -634,6 +755,42 @@ async fn handle_ws_connection(
     );
 }
 
+/// Send `msg`, giving up after `timeout`. Returns `false` if the send failed
+/// or timed out; the caller then drops the connection.
+async fn send_timed(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+    timeout: Duration,
+) -> bool {
+    match tokio::time::timeout(timeout, sender.send(msg)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            debug!(
+                "WebSocket send did not complete within {}s, disconnecting",
+                timeout.as_secs()
+            );
+            false
+        }
+    }
+}
+
+/// Serialize `value` and send it as a text frame with [`send_timed`].
+/// A value that fails to serialize is logged and skipped (returns `true`).
+async fn send_json<T: Serialize>(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    value: &T,
+    timeout: Duration,
+) -> bool {
+    match serde_json::to_string(value) {
+        Ok(json) => send_timed(sender, Message::Text(json), timeout).await,
+        Err(e) => {
+            warn!("Failed to serialize WebSocket message: {}", e);
+            true
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -641,6 +798,262 @@ async fn handle_ws_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- Real-socket helpers ------------------------------------------------
+
+    type ClientWs = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Serve `/ws/events` for `broadcaster` on a loopback port and connect.
+    async fn serve_and_connect(broadcaster: Arc<EventBroadcaster>) -> ClientWs {
+        let probe = broadcaster.clone();
+        let app = axum::Router::new()
+            .route("/ws/events", axum::routing::get(ws_handler))
+            .with_state(WsState {
+                broadcaster,
+                trusted_proxies: TrustedProxyConfig::none(),
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let before = broadcaster_receivers(&probe);
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/events"))
+            .await
+            .unwrap();
+        // The server subscribes to the broadcast channel only after the
+        // upgrade; wait for that so an event broadcast next is not missed.
+        // (Soft wait: a previous connection closing at the same time can hide
+        // the increase.)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while broadcaster_receivers(&probe) <= before && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ws
+    }
+
+    fn broadcaster_receivers(b: &EventBroadcaster) -> usize {
+        b.sender.receiver_count()
+    }
+
+    /// Next text message as JSON, or `None` if none arrives within `wait`.
+    async fn next_json(ws: &mut ClientWs, wait: Duration) -> Option<serde_json::Value> {
+        use tokio_tungstenite::tungstenite::Message as TMessage;
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, ws.next()).await.ok()??;
+            if let TMessage::Text(t) = msg.unwrap() {
+                return Some(serde_json::from_str(&t).unwrap());
+            }
+        }
+    }
+
+    fn ev(n: u64) -> WsEvent {
+        WsEvent {
+            event_type: "ResultSubmitted".to_string(),
+            data: serde_json::json!({ "n": n }),
+        }
+    }
+
+    async fn subscribe(ws: &mut ClientWs, msg: serde_json::Value) {
+        use tokio_tungstenite::tungstenite::Message as TMessage;
+        ws.send(TMessage::Text(msg.to_string())).await.unwrap();
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    // A client that stops reading is dropped, freeing its slot.
+    #[tokio::test]
+    async fn test_ws_client_that_stops_reading_is_disconnected() {
+        let broadcaster = Arc::new(
+            EventBroadcaster::with_buffer_size(16, 4).with_send_timeout(Duration::from_millis(200)),
+        );
+        // Held open but never read, so the server's sends eventually block.
+        let _client = serve_and_connect(broadcaster.clone()).await;
+        assert_eq!(broadcaster.active_connections(), 1);
+
+        let big = "x".repeat(64 * 1024);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while broadcaster.active_connections() > 0 && tokio::time::Instant::now() < deadline {
+            broadcaster.broadcast(WsEvent {
+                event_type: "ResultSubmitted".to_string(),
+                data: serde_json::json!({ "pad": big }),
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            broadcaster.active_connections(),
+            0,
+            "a client that never reads still holds its slot"
+        );
+    }
+
+    // Falling behind the live stream is signalled with a Gap message.
+    #[tokio::test]
+    async fn test_ws_lagged_client_receives_gap() {
+        let broadcaster = Arc::new(EventBroadcaster::with_buffer_size(2, 100));
+        let mut ws = serve_and_connect(broadcaster.clone()).await;
+        broadcaster.broadcast(ev(0));
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 1);
+
+        // Ten events with no await in between: the server task cannot run
+        // (current-thread runtime), so its receiver lags by 8.
+        for n in 1..=10 {
+            broadcaster.broadcast(ev(n));
+        }
+        let gap = next_json(&mut ws, WAIT).await.unwrap();
+        assert_eq!(gap["event_type"], GAP_EVENT_TYPE, "got {gap}");
+        assert_eq!(gap["data"]["missed"], 8);
+        assert!(gap.get("sequence_id").is_none());
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 10);
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 11);
+    }
+
+    // A since_id older than the replay buffer is signalled.
+    #[tokio::test]
+    async fn test_ws_replay_older_than_buffer_receives_gap() {
+        let broadcaster = Arc::new(EventBroadcaster::with_buffer_size(64, 2));
+        for n in 1..=5 {
+            broadcaster.broadcast(ev(n));
+        }
+        let mut ws = serve_and_connect(broadcaster.clone()).await;
+        subscribe(
+            &mut ws,
+            serde_json::json!({ "subscribe": [], "since_id": 0 }),
+        )
+        .await;
+
+        let gap = next_json(&mut ws, WAIT).await.unwrap();
+        assert_eq!(gap["event_type"], GAP_EVENT_TYPE, "got {gap}");
+        assert_eq!(gap["data"]["missed"], 3);
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 4);
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 5);
+    }
+
+    // An event both replayed and still queued live is sent once.
+    // Whether the server handles the subscribe (replay) or the queued live
+    // event first is a random `select!` choice, so try 40 connections: without
+    // the live-side check about half of them would see a duplicate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_ws_replayed_event_not_resent_live() {
+        let broadcaster = Arc::new(EventBroadcaster::with_buffer_size(64, 1000));
+        for _ in 0..40 {
+            let mut ws = serve_and_connect(broadcaster.clone()).await;
+            let seq0 = broadcaster.current_sequence_id();
+            broadcaster.broadcast(ev(0));
+            assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], seq0);
+
+            subscribe(
+                &mut ws,
+                serde_json::json!({ "subscribe": [], "since_id": seq0 }),
+            )
+            .await;
+            broadcaster.broadcast(ev(1));
+
+            assert_eq!(
+                next_json(&mut ws, WAIT).await.unwrap()["sequence_id"],
+                seq0 + 1
+            );
+            let extra = next_json(&mut ws, Duration::from_millis(100)).await;
+            assert!(extra.is_none(), "duplicate sent: {extra:?}");
+        }
+    }
+
+    // Replay does not resend events the connection already sent.
+    #[tokio::test]
+    async fn test_ws_replay_skips_events_already_sent() {
+        let broadcaster = Arc::new(EventBroadcaster::with_buffer_size(64, 100));
+        let mut ws = serve_and_connect(broadcaster.clone()).await;
+        broadcaster.broadcast(ev(1));
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 1);
+
+        subscribe(
+            &mut ws,
+            serde_json::json!({ "subscribe": [], "since_id": 0 }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        broadcaster.broadcast(ev(2));
+
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 2);
+        let extra = next_json(&mut ws, Duration::from_millis(300)).await;
+        assert!(extra.is_none(), "duplicate sent: {extra:?}");
+    }
+
+    // Resubscribing with a wider filter and an older since_id backfills the
+    // events that the narrower filter held back.
+    #[tokio::test]
+    async fn test_ws_resubscribe_backfills_filtered_events() {
+        let broadcaster = Arc::new(EventBroadcaster::with_buffer_size(64, 100));
+        let mut ws = serve_and_connect(broadcaster.clone()).await;
+        subscribe(&mut ws, serde_json::json!({ "subscribe": ["A"] })).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for t in ["B", "A"] {
+            broadcaster.broadcast(WsEvent {
+                event_type: t.to_string(),
+                data: serde_json::json!({}),
+            });
+        }
+        assert_eq!(next_json(&mut ws, WAIT).await.unwrap()["sequence_id"], 2);
+
+        subscribe(
+            &mut ws,
+            serde_json::json!({ "subscribe": ["A", "B"], "since_id": 0 }),
+        )
+        .await;
+        let got = next_json(&mut ws, WAIT).await.unwrap();
+        assert_eq!(got["sequence_id"], 1, "got {got}");
+        assert_eq!(got["event_type"], "B");
+        let extra = next_json(&mut ws, Duration::from_millis(300)).await;
+        assert!(extra.is_none(), "duplicate sent: {extra:?}");
+    }
+
+    #[test]
+    fn test_dedup_live_event_filtered_by_replay_is_not_skipped() {
+        // Replay from 0 sees event 1 but its filter holds it back; the client
+        // then widens the filter before the queued live copy is read.
+        let mut d = Dedup::new(10);
+        d.start_replay(0, 1);
+        assert!(!d.skip_replayed(1));
+        assert!(!d.skip_live(1), "live copy of an unsent event was skipped");
+    }
+
+    #[test]
+    fn test_dedup_skips_sent_and_below_cursor() {
+        let mut d = Dedup::new(10);
+        d.record_sent(3);
+        assert!(d.skip_live(3));
+        assert!(d.skip_replayed(3));
+        d.start_replay(5, 10);
+        assert!(d.skip_live(4), "client already has events up to its cursor");
+        assert!(!d.skip_live(6));
+    }
+
+    #[test]
+    fn test_dedup_cursor_above_newest_id_is_capped() {
+        // After a restart ids start at 1 again; a client reconnecting with its
+        // old cursor must still get new live events.
+        let mut d = Dedup::new(10);
+        d.start_replay(5000, 0);
+        assert!(!d.skip_live(1), "new live event hidden by a stale cursor");
+    }
+
+    #[test]
+    fn test_dedup_keeps_newest_ids() {
+        let mut d = Dedup::new(2);
+        for id in [1, 2, 3] {
+            d.record_sent(id);
+        }
+        assert!(!d.skip_replayed(1));
+        assert!(d.skip_replayed(2) && d.skip_replayed(3));
+    }
 
     #[test]
     fn test_event_broadcaster_creation() {
