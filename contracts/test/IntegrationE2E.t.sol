@@ -483,7 +483,7 @@ contract IntegrationE2E_ProverRegistryTest is Test {
         uint256 selReqId = proverRegistry.requestProverSelection(commitment);
 
         // Must be in a later block
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
         address selected = proverRegistry.fulfillProverSelection(selReqId, secret);
         assertEq(selected, prover1, "only registered prover should be selected");
 

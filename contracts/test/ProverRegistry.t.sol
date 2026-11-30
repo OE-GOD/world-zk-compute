@@ -813,8 +813,8 @@ contract ProverRegistryTest is Test {
         // Verify nextRequestId incremented
         assertEq(registry.nextRequestId(), 1);
 
-        // Step 2: Advance 1 block (reveal must be in a later block)
-        vm.roll(block.number + 1);
+        // Step 2: Advance 2 blocks (the reveal must come after the block following the commit)
+        vm.roll(block.number + 2);
 
         // Step 3: Fulfill (reveal phase)
         address selected = registry.fulfillProverSelection(requestId, secret);
@@ -836,7 +836,7 @@ contract ProverRegistryTest is Test {
         bytes32 commitment = keccak256(abi.encodePacked(secret));
 
         uint256 requestId = registry.requestProverSelection(commitment);
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
 
         bytes32 wrongSecret = keccak256("wrong secret");
         vm.expectRevert(ProverRegistry.InvalidSecret.selector);
@@ -865,7 +865,7 @@ contract ProverRegistryTest is Test {
         bytes32 commitment = keccak256(abi.encodePacked(secret));
 
         uint256 requestId = registry.requestProverSelection(commitment);
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
 
         // Fulfill once (success)
         registry.fulfillProverSelection(requestId, secret);
@@ -882,7 +882,7 @@ contract ProverRegistryTest is Test {
         bytes32 commitment = keccak256(abi.encodePacked(secret));
 
         uint256 requestId = registry.requestProverSelection(commitment);
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
 
         vm.expectRevert(ProverRegistry.NoActiveProvers.selector);
         registry.fulfillProverSelection(requestId, secret);
@@ -893,7 +893,7 @@ contract ProverRegistryTest is Test {
         _registerDefaultProver(prover1);
 
         bytes32 secret = keccak256("my secret");
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
 
         vm.expectRevert(ProverRegistry.RequestNotFound.selector);
         registry.fulfillProverSelection(999, secret);
@@ -917,7 +917,7 @@ contract ProverRegistryTest is Test {
             bytes32 commitment = keccak256(abi.encodePacked(secret));
 
             uint256 requestId = registry.requestProverSelection(commitment);
-            vm.roll(block.number + 1);
+            vm.roll(block.number + 2);
 
             address selected = registry.fulfillProverSelection(requestId, secret);
 
@@ -962,10 +962,54 @@ contract ProverRegistryTest is Test {
         bytes32 commitment = keccak256(abi.encodePacked(secret));
 
         uint256 requestId = registry.requestProverSelection(commitment);
-        vm.roll(block.number + 1);
+        vm.roll(block.number + 2);
 
         address selected = registry.fulfillProverSelection(requestId, secret);
         assertEq(selected, prover1, "only active prover should always be selected");
+    }
+
+    /// @notice A reveal in the block right after the commit reverts: blockhash(commit block + 1)
+    ///         would read as zero there, leaving the seed known at commit time.
+    function testCommitRevealNextBlockReverts() public {
+        _registerDefaultProver(prover1);
+
+        bytes32 secret = keccak256("next block secret");
+        uint256 requestId = registry.requestProverSelection(keccak256(abi.encodePacked(secret)));
+        vm.roll(block.number + 1);
+
+        vm.expectRevert(ProverRegistry.SameBlockReveal.selector);
+        registry.fulfillProverSelection(requestId, secret);
+    }
+
+    /// @notice The last accepted reveal is 257 blocks after the commit, while
+    ///         blockhash(commit block + 1) is still available.
+    function testCommitRevealLastBlockInWindow() public {
+        _registerDefaultProver(prover1);
+
+        bytes32 secret = keccak256("last block secret");
+        uint256 commitBlock = block.number;
+        uint256 requestId = registry.requestProverSelection(keccak256(abi.encodePacked(secret)));
+        vm.roll(commitBlock + 257);
+        vm.setBlockhash(commitBlock + 1, keccak256("block after commit"));
+
+        uint256 expectedSeed = uint256(keccak256(abi.encodePacked(secret, keccak256("block after commit"))));
+        vm.expectEmit(true, true, false, true);
+        emit SelectionFulfilled(requestId, prover1, expectedSeed);
+        registry.fulfillProverSelection(requestId, secret);
+    }
+
+    /// @notice A reveal more than 257 blocks after the commit reverts: blockhash(commit block + 1)
+    ///         reads as zero by then.
+    function testCommitRevealTooLateReverts() public {
+        _registerDefaultProver(prover1);
+
+        bytes32 secret = keccak256("late secret");
+        uint256 commitBlock = block.number;
+        uint256 requestId = registry.requestProverSelection(keccak256(abi.encodePacked(secret)));
+        vm.roll(commitBlock + 258);
+
+        vm.expectRevert(ProverRegistry.RevealTooLate.selector);
+        registry.fulfillProverSelection(requestId, secret);
     }
 
     /// @notice A reveal several blocks after the commit uses blockhash(commit block + 1) in the seed
