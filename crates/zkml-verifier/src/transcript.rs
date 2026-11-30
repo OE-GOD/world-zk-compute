@@ -21,7 +21,10 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 /// Set up the initial Fiat-Shamir transcript matching Remainder's ECTranscript protocol.
 ///
 /// # Arguments
-/// * `circuit_hash` - 32-byte SHA3-256 hash of the circuit description
+/// * `circuit_hash` - 32-byte Remainder circuit-description hash: SHA3-256 of the
+///   serde_json-serialized `GKRCircuitDescription` (Remainder's default
+///   `CircuitHashType::Sha3_256`). The proof only verifies if this matches what the
+///   prover absorbed; see `CircuitConfig.circuitHash` in `RemainderVerifier.sol`.
 /// * `pub_inputs` - Public input Fq values
 /// * `input_commit_coords` - Flattened EC commitment coordinates [x0, y0, x1, y1, ...]
 ///

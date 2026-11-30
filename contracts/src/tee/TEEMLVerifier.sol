@@ -11,7 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 /// @author World ZK Compute
 /// @notice Happy path: verify ECDSA attestation from TEE enclave (~3K gas).
 ///         Dispute path: fall back to existing RemainderVerifier DAG proof verification.
-/// @dev Uses Ownable2Step for safe admin transfers, Pausable for emergency stops,
+/// @dev Admin is set via UUPSUpgradeable (one-step changeAdmin), Pausable for emergency stops,
 ///      and ReentrancyGuard to protect ETH payouts from reentrancy.
 ///      Uses EIP-712 structured data signing for cross-chain replay protection.
 ///      Storage is packed for gas efficiency:
