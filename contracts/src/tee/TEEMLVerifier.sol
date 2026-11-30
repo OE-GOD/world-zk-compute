@@ -17,6 +17,9 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 ///      Storage is packed for gas efficiency:
 ///      - PackedEnclaveInfo: 2 slots (was 3) — registered+active+registeredAt packed with address key
 ///      - PackedMLResult: saves 4 slots per result via uint40 timestamps and bool packing
+// The constructor sets _initialized to its maximum, so the implementation cannot be
+// initialized (test_implementationCannotBeInitializedDirectly); Slither does not see this.
+// slither-disable-next-line unprotected-upgrade
 contract TEEMLVerifier is ITEEMLVerifier, UUPSUpgradeable, Pausable, ReentrancyGuard {
     using ECDSA for bytes32;
 

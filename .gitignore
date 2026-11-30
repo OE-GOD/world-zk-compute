@@ -10,6 +10,7 @@ target/
 contracts/out/
 contracts/cache/
 contracts/.gas-snapshot-new
+contracts/out-slither/
 
 # Node
 node_modules/

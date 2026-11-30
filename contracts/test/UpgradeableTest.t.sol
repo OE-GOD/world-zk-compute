@@ -660,6 +660,12 @@ contract UpgradeableTest is Test {
         engine.reinitialize(2);
     }
 
+    /// @notice The bare implementation cannot be initialized; only the proxy can.
+    function test_implementationCannotBeInitializedDirectly() public {
+        vm.expectRevert(UUPSUpgradeable.AlreadyInitialized.selector);
+        impl.initialize(registry, address(mockVerifier), feeRecipient, user1);
+    }
+
     // ========================================================================
     // 11. Proxy constructor edge cases
     // ========================================================================

@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import {RemainderVerifier} from "../src/remainder/RemainderVerifier.sol";
+import {RemainderVerifierUpgradeable} from "../src/remainder/RemainderVerifierUpgradeable.sol";
 import {UUPSUpgradeable, UUPSProxy, StorageSlot} from "../src/Upgradeable.sol";
 import {DeployRemainderVerifierHelper} from "./helpers/DeployRemainderVerifier.sol";
 
@@ -283,6 +284,18 @@ contract RemainderVerifierUpgradeableTest is Test, DeployRemainderVerifierHelper
         // Any attempt to initialize directly should revert with AlreadyInitialized.
         vm.expectRevert(UUPSUpgradeable.AlreadyInitialized.selector);
         impl.initialize(address(0xDEAD));
+    }
+
+    /// @notice The bare RemainderVerifierUpgradeable implementation cannot be initialized
+    ///         through initialize or initializeV2; only the proxy can.
+    function test_upgradeableImplementationCannotBeInitializedDirectly() public {
+        RemainderVerifierUpgradeable impl = new RemainderVerifierUpgradeable();
+
+        vm.expectRevert(UUPSUpgradeable.AlreadyInitialized.selector);
+        impl.initialize(address(0xDEAD));
+
+        vm.expectRevert(bytes("Already initialized to v2+"));
+        impl.initializeV2(address(0xDEAD));
     }
 
     /// @notice Verify proxiableUUID returns the correct slot on the implementation
