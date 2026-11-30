@@ -148,7 +148,8 @@ impl ModelRegistry {
     ///
     /// Reads the file from disk, computes its SHA-256 hash, and stores the
     /// model.  If `expected_hash` is provided, the computed hash is compared
-    /// against it (case-insensitive, optional `0x` prefix accepted).
+    /// against it (case-insensitive, surrounding whitespace ignored, optional
+    /// `0x`/`0X` prefix accepted).
     ///
     /// Returns `Err` if:
     /// - the registry is at capacity ([`RegistryError::CapacityExceeded`]),
@@ -181,9 +182,11 @@ impl ModelRegistry {
 
         // Validate hash if an expected value was supplied.
         if let Some(expected) = expected_hash {
-            let expected_clean = expected
+            let trimmed = expected.trim();
+            let expected_clean = trimmed
                 .strip_prefix("0x")
-                .unwrap_or(expected)
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed)
                 .to_ascii_lowercase();
             if computed_hash != expected_clean {
                 return Err(RegistryError::HashMismatch {
@@ -484,6 +487,38 @@ mod tests {
         // Uppercase.
         reg.load_model_from_bytes("hv3", "/hv3", &bytes, Some(&hash.to_uppercase()))
             .expect("uppercase hash should pass");
+    }
+
+    #[test]
+    fn test_hash_validation_trims_whitespace_and_uppercase_prefix() {
+        let reg = make_registry(5);
+        let bytes = sample_bytes("hw");
+        let hash = compute_model_hash(&bytes);
+
+        // Surrounding whitespace (e.g. a trailing newline from a file or form).
+        reg.load_model_from_bytes("hw1", "/hw1", &bytes, Some(&format!("  {}\n", hash)))
+            .expect("whitespace around the hash should be ignored");
+
+        // Whitespace around a 0x-prefixed hash.
+        reg.load_model_from_bytes("hw2", "/hw2", &bytes, Some(&format!("\t0x{} ", hash)))
+            .expect("whitespace around a 0x-prefixed hash should be ignored");
+
+        // Uppercase 0X prefix.
+        reg.load_model_from_bytes(
+            "hw3",
+            "/hw3",
+            &bytes,
+            Some(&format!("0X{}", hash.to_uppercase())),
+        )
+        .expect("0X-prefixed hash should pass");
+
+        // Whitespace inside the hash is still a mismatch.
+        let mut inner_space = hash.clone();
+        inner_space.insert(10, ' ');
+        assert!(matches!(
+            reg.load_model_from_bytes("hw4", "/hw4", &bytes, Some(&inner_space)),
+            Err(RegistryError::HashMismatch { .. })
+        ));
     }
 
     // -- Test 9: hash validation (fail) ------------------------------------

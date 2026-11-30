@@ -3,7 +3,8 @@
 # Extract contract ABIs from forge build output.
 #
 # Runs forge build, extracts ABIs for key contracts, and copies them to the
-# TypeScript and Python SDK directories.
+# TypeScript SDK directory. (The Python SDK reads no ABI files: its ABIs are
+# Python literals in sdk/python/worldzk/*.py, maintained by hand.)
 #
 # Usage:
 #   ./scripts/generate-abis.sh
@@ -42,7 +43,6 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONTRACTS_DIR="$PROJECT_ROOT/contracts"
 CONTRACTS_OUT="$CONTRACTS_DIR/out"
 TS_ABI_DIR="$PROJECT_ROOT/sdk/typescript/src/abi"
-PY_ABI_DIR="$PROJECT_ROOT/sdk/python/worldzk/abi"
 
 # ---------------------------------------------------------------------------
 # Contracts to extract
@@ -70,9 +70,8 @@ OPTIONS:
 DESCRIPTION:
   Runs forge build in the contracts/ directory, then extracts the ABI for
   each key contract from the forge output artifacts in contracts/out/.
-  Copies the resulting JSON files to:
-    - sdk/typescript/src/abi/
-    - sdk/python/worldzk/abi/
+  Copies the resulting JSON files to sdk/typescript/src/abi/.
+  The Python SDK reads no ABI files (its ABIs are inline in worldzk/*.py).
 
 CONTRACTS:
   ExecutionEngine, ProgramRegistry, TEEMLVerifier, ITEEMLVerifier
@@ -129,10 +128,9 @@ fi
 ok "Contracts compiled successfully"
 
 # ---------------------------------------------------------------------------
-# Create output directories
+# Create output directory
 # ---------------------------------------------------------------------------
 mkdir -p "$TS_ABI_DIR"
-mkdir -p "$PY_ABI_DIR"
 
 # ---------------------------------------------------------------------------
 # Extract ABIs
@@ -187,9 +185,6 @@ print(json.dumps(data.get('abi', []), indent=2))
     # Write to TypeScript SDK directory
     echo "$abi_json" > "$TS_ABI_DIR/${name}.json"
 
-    # Write to Python SDK directory
-    echo "$abi_json" > "$PY_ABI_DIR/${name}.json"
-
     local entry_count=""
     if [[ "$HAS_JQ" == "true" ]]; then
         entry_count=$(echo "$abi_json" | jq 'length' 2>/dev/null)
@@ -219,30 +214,22 @@ if [[ "$FAILED" -gt 0 ]]; then
 fi
 echo ""
 info "TypeScript: $TS_ABI_DIR/"
-info "Python:     $PY_ABI_DIR/"
 echo ""
 
-printf "  ${BOLD}%-25s %-40s %-40s${RESET}\n" "CONTRACT" "TYPESCRIPT" "PYTHON"
-printf "  %-25s %-40s %-40s\n" "-------------------------" "----------------------------------------" "----------------------------------------"
+printf "  ${BOLD}%-25s %-40s${RESET}\n" "CONTRACT" "TYPESCRIPT"
+printf "  %-25s %-40s\n" "-------------------------" "----------------------------------------"
 
 for contract in "${CONTRACTS[@]}"; do
     ts_file="$TS_ABI_DIR/${contract}.json"
-    py_file="$PY_ABI_DIR/${contract}.json"
 
     ts_status="--"
-    py_status="--"
 
     if [[ -f "$ts_file" ]]; then
         ts_size=$(wc -c < "$ts_file" | tr -d ' ')
         ts_status="${ts_size} bytes"
     fi
 
-    if [[ -f "$py_file" ]]; then
-        py_size=$(wc -c < "$py_file" | tr -d ' ')
-        py_status="${py_size} bytes"
-    fi
-
-    printf "  %-25s %-40s %-40s\n" "$contract" "$ts_status" "$py_status"
+    printf "  %-25s %-40s\n" "$contract" "$ts_status"
 done
 
 echo ""
