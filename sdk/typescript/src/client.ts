@@ -197,6 +197,10 @@ export class Client {
   ): Promise<T> {
     const { params, body, retry = true } = options;
     const attempts = retry ? this.maxRetries : 1;
+    // A write (POST, DELETE, ...) is retried only after a 429 or 503, which
+    // say the server refused it. A 502, 504, timeout or network error does
+    // not say whether the server acted, so a retried write could run twice.
+    const idempotent = ['GET', 'HEAD'].includes(method.toUpperCase());
 
     // Build URL with query params
     let url = `${this.baseUrl}${path}`;
@@ -248,7 +252,8 @@ export class Client {
             responseData as ApiErrorResponse,
             response.status
           );
-          if (error.isRetryable && attempt < attempts - 1) {
+          const refused = response.status === 429 || response.status === 503;
+          if (error.isRetryable && (idempotent || refused) && attempt < attempts - 1) {
             const delay = error.retryDelayMs ?? 1000;
             await sleep(delay);
             continue;
@@ -271,7 +276,7 @@ export class Client {
             lastError = new NetworkError('WZK-5000', `Network error: ${e.message}`, 0);
           }
 
-          if (attempt < attempts - 1) {
+          if (idempotent && attempt < attempts - 1) {
             await sleep(1000);
             continue;
           }

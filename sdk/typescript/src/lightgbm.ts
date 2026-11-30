@@ -155,6 +155,9 @@ function hexToBytes(hex: string): Uint8Array {
   if (clean.startsWith('0x') || clean.startsWith('0X')) {
     clean = clean.slice(2);
   }
+  if (!/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new InputValidationError(`Hex ID contains non-hex characters: '${hex}'`);
+  }
   if (clean.length % 2 !== 0) {
     clean = '0' + clean;
   }
@@ -236,7 +239,12 @@ function parseLightGBMNode(
 
   // Leaf node: has "leaf_index" or "leaf_value"
   if ('leaf_index' in node || 'leaf_value' in node) {
-    const leafValue = Number(node.leaf_value ?? 0.0);
+    const leafValue = node.leaf_value;
+    if (typeof leafValue !== 'number' || !Number.isFinite(leafValue)) {
+      throw new ModelParseError(
+        `Tree ${treeIdx}: leaf_value must be a finite number, got ${JSON.stringify(leafValue)}`
+      );
+    }
     nodes.push({
       isLeaf: 1,
       featureIdx: 0,
@@ -249,14 +257,25 @@ function parseLightGBMNode(
   }
 
   // Internal (split) node
-  const splitFeature = Number(node.split_feature ?? 0);
-  const threshold = Number(node.threshold ?? 0.0);
+  const splitFeature = node.split_feature;
+  const threshold = node.threshold;
   const decisionType = node.decision_type ?? '<=';
 
   if (decisionType !== '<=' && decisionType !== '<') {
     throw new ModelParseError(
       `Tree ${treeIdx}: unsupported decision_type '${decisionType}'. ` +
       `Only '<=' and '<' are supported (categorical splits are not supported).`
+    );
+  }
+
+  if (typeof splitFeature !== 'number' || !Number.isInteger(splitFeature)) {
+    throw new ModelParseError(
+      `Tree ${treeIdx}: split_feature must be an integer, got ${JSON.stringify(splitFeature)}`
+    );
+  }
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold)) {
+    throw new ModelParseError(
+      `Tree ${treeIdx}: threshold must be a finite number, got ${JSON.stringify(threshold)}`
     );
   }
 
@@ -342,10 +361,15 @@ function parseLightGBMModelJSON(data: LightGBMJsonModel): InternalModel {
       "Invalid LightGBM JSON: missing 'max_feature_idx'"
     );
   }
-  const numFeatures = Number(maxFeatureIdx) + 1;
-  if (numFeatures <= 0 || !Number.isFinite(numFeatures)) {
+  if (typeof maxFeatureIdx !== 'number' || !Number.isInteger(maxFeatureIdx)) {
     throw new ModelParseError(
-      `num_features must be positive, got ${numFeatures}`
+      `max_feature_idx must be an integer, got ${JSON.stringify(maxFeatureIdx)}`
+    );
+  }
+  const numFeatures = maxFeatureIdx + 1;
+  if (numFeatures <= 0 || numFeatures > 0xffffffff) {
+    throw new ModelParseError(
+      `num_features must be positive and fit in a u32, got ${numFeatures}`
     );
   }
 
