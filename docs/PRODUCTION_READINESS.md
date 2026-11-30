@@ -494,7 +494,7 @@ docker compose down -v
 ### Monitoring
 
 - [ ] Start monitoring: `docker compose -f docker-compose.sepolia.yml -f docker-compose.monitoring.yml --env-file .env.sepolia up -d`
-- [ ] Grafana accessible at `http://localhost:3001`
+- [ ] Grafana accessible at `http://localhost:3002`
 - [ ] Import `monitoring/grafana-sepolia.json` dashboard
 - [ ] Verify Prometheus scraping operator metrics (the enclave's `/metrics` returns JSON, not the Prometheus text format)
 
