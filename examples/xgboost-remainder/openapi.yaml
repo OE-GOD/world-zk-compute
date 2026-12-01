@@ -26,12 +26,12 @@ info:
     | `--request-timeout <secs>` | `120` | Per-request timeout in seconds (0 = no timeout) |
     | `--enable-cors` | `false` | Enable CORS headers on all responses |
     | `--cors-origins <list>` | *(all)* | Restrict CORS to specific origins |
-    | `--model-format` | `xgboost` | Model format: `xgboost` or `lightgbm` |
+    | `--model-format` | `auto` | Model format: `auto`, `xgboost` or `lightgbm` |
 
     ## Authentication
 
     When started with `--api-key <key>`, all POST routes (`/prove`,
-    `/prove/batch`) require the header `Authorization: Bearer <key>`.
+    `/prove/bundle`, `/prove/batch`) require the header `Authorization: Bearer <key>`.
     GET `/health` is always unauthenticated (suitable for load-balancer
     health checks).
 
@@ -111,10 +111,10 @@ paths:
   /prove:
     post:
       operationId: prove
-      summary: Generate a single ZK proof
+      summary: Generate a single proof
       description: |
         Runs XGBoost inference on the provided feature vector, then generates
-        a GKR+Hyrax zero-knowledge proof of correct inference.
+        a GKR+Hyrax proof of the inference.
 
         The circuit and Pedersen generators are cached from server startup,
         so only the witness computation and proving step run per-request.
@@ -145,7 +145,8 @@ paths:
                 predicted_class: 0
                 proof_hex: "00000000000000200000001f4a9b..."
                 circuit_hash: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
-                public_inputs_hex: "0000000000000000000000000000000000000000000000000000000000000000"
+                public_inputs_hex: "00000000"
+                gens_hex: "00000000000000000000..."
                 proof_size_bytes: 47520
                 prove_time_ms: 1230
         "400":
@@ -219,6 +220,65 @@ paths:
               example:
                 error: "Proof generation timed out after 120s"
 
+  /prove/bundle:
+    post:
+      operationId: proveBundle
+      summary: Generate a single proof as a ProofBundle JSON
+      description: |
+        Same request, checks and errors as POST /prove. The answer is a
+        self-contained bundle that also carries the circuit description.
+        Hex fields have a `0x` prefix, except `dag_circuit_description`.
+      tags:
+        - Proving
+      security:
+        - bearerAuth: []
+        - {}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProveRequest"
+      responses:
+        "200":
+          description: Proof generated successfully.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  proof_hex:
+                    type: string
+                  gens_hex:
+                    type: string
+                  public_inputs_hex:
+                    type: string
+                  dag_circuit_description:
+                    type: string
+                  circuit_hash:
+                    type: string
+                  timestamp:
+                    type: integer
+                    description: Unix time in seconds.
+                  prover_version:
+                    type: string
+                  predicted_class:
+                    type: integer
+                  prove_time_ms:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/Error"
+        "500":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        "504":
+          $ref: "#/components/responses/Error"
+
   /prove/batch:
     post:
       operationId: proveBatch
@@ -261,19 +321,22 @@ paths:
                   - predicted_class: 0
                     proof_hex: "00000000000000200000001f..."
                     circuit_hash: "a1b2c3d4e5f6..."
-                    public_inputs_hex: "00000000..."
+                    public_inputs_hex: "00000000"
+                    gens_hex: "00000000000000000000..."
                     proof_size_bytes: 47520
                     prove_time_ms: 1230
                   - predicted_class: 2
                     proof_hex: "00000000000000200000001f..."
                     circuit_hash: "a1b2c3d4e5f6..."
-                    public_inputs_hex: "00000000..."
+                    public_inputs_hex: "00000002"
+                    gens_hex: "00000000000000000000..."
                     proof_size_bytes: 47520
                     prove_time_ms: 1180
                   - predicted_class: 1
                     proof_hex: "00000000000000200000001f..."
                     circuit_hash: "a1b2c3d4e5f6..."
-                    public_inputs_hex: "00000000..."
+                    public_inputs_hex: "00000001"
+                    gens_hex: "00000000000000000000..."
                     proof_size_bytes: 47520
                     prove_time_ms: 1205
                 total_time_ms: 3680
@@ -363,6 +426,14 @@ paths:
                 error: "Batch proof generation timed out after 120s"
 
 components:
+  responses:
+    Error:
+      description: See the same status code under POST /prove.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
   securitySchemes:
     bearerAuth:
       type: http
@@ -447,6 +518,7 @@ components:
         - proof_hex
         - circuit_hash
         - public_inputs_hex
+        - gens_hex
         - proof_size_bytes
         - prove_time_ms
       properties:
@@ -475,10 +547,16 @@ components:
         public_inputs_hex:
           type: string
           description: |
-            Hex-encoded public inputs for the proof. These are the values
-            the on-chain verifier checks against (e.g., the predicted class
-            encoded as a field element).
-          example: "0000000000000000000000000000000000000000000000000000000000000000"
+            Hex-encoded public inputs for the proof: the predicted class
+            as 4 big-endian bytes.
+          example: "00000000"
+        gens_hex:
+          type: string
+          description: |
+            Hex-encoded, ABI-encoded Pedersen generators the proof was
+            made with. The same value is returned for every proof from
+            this server.
+          example: "00000000000000000000..."
         proof_size_bytes:
           type: integer
           description: Size of the raw proof in bytes (before hex encoding).

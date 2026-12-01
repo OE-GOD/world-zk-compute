@@ -47,8 +47,9 @@ anomaly-detector/
 **Host** (untrusted):
 1. Creates sample input with normal and anomalous data points.
 2. Serializes input and computes its SHA-256 hash.
-3. Demonstrates the submission flow: upload input, submit to chain,
-   wait for proof, parse results from the journal.
+3. Prints the submission flow (upload input, submit to chain, wait for
+   proof, parse results from the journal) as a simulation: nothing is
+   sent, proven or verified.
 
 The guest is designed as a template -- replace the z-score algorithm
 with more sophisticated methods (Isolation Forest, DBSCAN, neural
@@ -76,7 +77,7 @@ cargo run --release -p anomaly-detector-host
 ```
 
 The host program prepares 10 sample data points (8 normal + 2
-anomalous) and walks through the World ZK Compute submission flow.
+anomalous) and prints a simulation of the World ZK Compute submission flow.
 
 ## Example output
 
@@ -86,24 +87,20 @@ anomalous) and walks through the World ZK Compute submission flow.
 1. Preparing detection input...
    - 10 data points to analyze
    - Threshold: 0.8
+   - Input hash (SHA-256 of the uploaded bytes): 0x8b58c175...
 
-2. Uploading input data...
+2. Uploading input data (simulated: only builds a data: URL)...
 
-3. Program image ID: 0x4242...
+3. Program image ID (placeholder): 0x4242...
 
-4. Submitting detection job to World ZK Compute...
+4. Submitting detection job to World ZK Compute (simulated: nothing is sent)...
 
-5. Waiting for proof...
+5. Waiting for proof (simulated)...
 
-6. Detection results (from proof journal):
-   - Total analyzed: 10
-   - Anomalies found: 2
-   - Risk score: 15.00%
-   - Flagged IDs:
-     - 0x0800...
-     - 0x0900...
+6. Detection results (simulated): none, no proof was made
+   - A real run decodes DetectionOutput from the proof journal
 
-7. Proof verified on-chain!
+7. Verification (simulated): nothing was verified, on-chain or locally
 ```
 
 ## Detection parameters
