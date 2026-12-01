@@ -60,14 +60,15 @@ Provers authenticate using EIP-191 signed messages:
 | `RPC_URL` | `--rpc-url` | *required* | Ethereum RPC URL for on-chain verification |
 | `ENGINE_ADDRESS` | `--engine-address` | *required* | ExecutionEngine contract address |
 | `STORAGE_DIR` | `--storage-dir` | *(none)* | Directory for persistent storage (in-memory if unset) |
+| `MAX_MEMORY_BYTES` | `--max-memory-bytes` | `1073741824` (1 GiB) | Most bytes the in-memory store holds (each input is charged its size plus 128); ignored with `STORAGE_DIR` |
 | `SKIP_CHAIN_VERIFICATION` | `--skip-chain-verification` | `false` | Skip on-chain checks (testing only) |
 
 Supports `.env` file via `dotenvy`.
 
 ## Storage
 
-- **In-memory** (default): Fast, but data is lost on restart
-- **File-backed** (`STORAGE_DIR`): Inputs persisted as `{request_id}.bin` files with in-memory cache. Each file is written to a temporary file, synced and renamed into place. On Unix a missing directory is created 0700, an existing one keeps its mode (a warning is logged when group or other users can access it), each file is created 0600, and the directory is synced after the rename. An upload that cannot be written answers 500.
+- **In-memory** (default): Fast, but data is lost on restart. Holds at most `MAX_MEMORY_BYTES`; an upload past it answers 507 and nothing is evicted (nothing is deleted after it is served either, so a full store stays full until a restart)
+- **File-backed** (`STORAGE_DIR`): Inputs persisted as `{request_id}.bin` files, read from disk on each fetch; none are kept in memory. Each file is written to a temporary file, synced and renamed into place. On Unix a missing directory is created 0700, an existing one keeps its mode (a warning is logged when group or other users can access it), each file is created 0600, and the directory is synced after the rename. An upload that cannot be written answers 500. Uploads are stored one at a time.
 
 ## Rate Limiting
 

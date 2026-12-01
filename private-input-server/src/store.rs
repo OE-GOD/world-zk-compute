@@ -1,12 +1,13 @@
 //! Input Storage
 //!
-//! File-backed + in-memory storage for private inputs, keyed by request ID.
+//! Storage for private inputs, keyed by request ID: in memory, up to a byte
+//! limit, or in files in a storage directory.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, PoisonError, RwLock};
 use tracing::{debug, info, warn};
 
 /// Stored input entry
@@ -19,12 +20,32 @@ pub struct StoredInput {
     pub digest: [u8; 32],
 }
 
-/// File-backed + in-memory input store
+/// Default for the most bytes an in-memory store holds (1 GiB).
+pub const DEFAULT_MEMORY_LIMIT: usize = 1 << 30;
+
+/// Bytes charged for each in-memory input on top of its data, so that many
+/// tiny inputs cannot grow the map without bound.
+const ENTRY_OVERHEAD: usize = 128;
+
+/// Inputs held in memory, with the bytes charged for them.
+#[derive(Default)]
+struct Memory {
+    inputs: HashMap<u64, StoredInput>,
+    bytes: usize,
+}
+
+/// Input store: in memory, or file-backed when it has a storage directory.
+/// A file-backed store keeps no inputs in memory; the files are the only copy.
 pub struct InputStore {
-    /// In-memory cache (request_id -> input)
-    memory: RwLock<HashMap<u64, StoredInput>>,
+    /// Inputs of an in-memory store (unused with a storage directory)
+    memory: RwLock<Memory>,
+    /// Most bytes `memory` may be charged; a put beyond it is refused
+    memory_limit: usize,
     /// Optional directory for persistent storage
     storage_dir: Option<PathBuf>,
+    /// Held for the whole of each put, so that two puts never interleave. A
+    /// put blocks on it and on file IO: call it from the blocking pool.
+    put_lock: Mutex<()>,
 }
 
 impl Default for InputStore {
@@ -34,12 +55,21 @@ impl Default for InputStore {
 }
 
 impl InputStore {
-    /// Create a new in-memory store
+    /// Create a new in-memory store holding at most `DEFAULT_MEMORY_LIMIT` bytes
     pub fn new() -> Self {
         Self {
-            memory: RwLock::new(HashMap::new()),
+            memory: RwLock::new(Memory::default()),
+            memory_limit: DEFAULT_MEMORY_LIMIT,
             storage_dir: None,
+            put_lock: Mutex::new(()),
         }
+    }
+
+    /// Set the most bytes an in-memory store holds. Each input is charged its
+    /// size plus a fixed overhead. A file-backed store ignores it.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Self {
+        self.memory_limit = bytes;
+        self
     }
 
     /// Create a store with file-backed persistence. On Unix a directory that
@@ -70,8 +100,10 @@ impl InputStore {
             }
         }
         Ok(Self {
-            memory: RwLock::new(HashMap::new()),
+            memory: RwLock::new(Memory::default()),
+            memory_limit: DEFAULT_MEMORY_LIMIT,
             storage_dir: Some(dir),
+            put_lock: Mutex::new(()),
         })
     }
 
@@ -82,27 +114,47 @@ impl InputStore {
     /// written and synced the error is returned and the new input is not
     /// kept (its file is removed, unless that fails too). An earlier input for
     /// the same request ID is then served only if its file is still on disk.
-    /// Nothing orders two puts for the same request ID.
+    ///
+    /// Without a storage directory a put that would take the store past its
+    /// memory limit is refused with `ErrorKind::StorageFull`, and nothing is
+    /// evicted: inputs are never deleted, so a full store stays full until
+    /// the server restarts.
+    ///
+    /// Puts run one at a time; this blocks while another put runs, and does
+    /// blocking file IO, so async code should call it on the blocking pool.
     pub fn put(&self, request_id: u64, data: Vec<u8>) -> std::io::Result<[u8; 32]> {
+        let _one_put_at_a_time = self.put_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let digest = sha256(&data);
 
         if let Some(ref dir) = self.storage_dir {
             let path = dir.join(format!("{}.bin", request_id));
             if let Err(e) = write_private_file_atomic(&path, &data) {
                 warn!("Failed to persist input {} to disk: {}", request_id, e);
-                // A failure after the rename removes the file, and with it an
-                // earlier input for this request; memory must not serve that
-                // input either. After an earlier failure the old file is still
-                // there, and get() reads it back.
-                self.memory.write().unwrap().remove(&request_id);
                 return Err(e);
             }
             debug!("Persisted input {} to {:?}", request_id, path);
+        } else {
+            let mut memory = self.memory.write().unwrap();
+            let replaced = memory
+                .inputs
+                .get(&request_id)
+                .map_or(0, |old| old.data.len() + ENTRY_OVERHEAD);
+            let bytes = memory.bytes - replaced + data.len() + ENTRY_OVERHEAD;
+            if bytes > self.memory_limit {
+                warn!(
+                    "Refused input {}: the store would hold {} bytes, over its limit of {}",
+                    request_id, bytes, self.memory_limit
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "input store is full",
+                ));
+            }
+            memory.bytes = bytes;
+            memory
+                .inputs
+                .insert(request_id, StoredInput { data, digest });
         }
-
-        // Store in memory
-        let stored = StoredInput { data, digest };
-        self.memory.write().unwrap().insert(request_id, stored);
 
         info!(
             "Stored input for request {}: digest={}",
@@ -112,52 +164,61 @@ impl InputStore {
         Ok(digest)
     }
 
-    /// Get input data for a request ID
+    /// Get input data for a request ID. A file-backed store reads the file
+    /// each time (blocking file IO) and does not keep it in memory.
     pub fn get(&self, request_id: u64) -> Option<StoredInput> {
-        // Try memory first
-        if let Some(stored) = self.memory.read().unwrap().get(&request_id) {
-            return Some(stored.clone());
-        }
-
-        // Try disk fallback
-        if let Some(ref dir) = self.storage_dir {
-            let path = dir.join(format!("{}.bin", request_id));
-            if let Ok(data) = std::fs::read(&path) {
-                let digest = sha256(&data);
-                let stored = StoredInput { data, digest };
-                // Cache in memory
-                self.memory
-                    .write()
-                    .unwrap()
-                    .insert(request_id, stored.clone());
-                return Some(stored);
-            }
-        }
-
-        None
+        let Some(ref dir) = self.storage_dir else {
+            return self.memory.read().unwrap().inputs.get(&request_id).cloned();
+        };
+        let data = std::fs::read(dir.join(format!("{}.bin", request_id))).ok()?;
+        let digest = sha256(&data);
+        Some(StoredInput { data, digest })
     }
 
     /// Remove input for a request ID
     #[allow(dead_code)]
     pub fn remove(&self, request_id: u64) -> bool {
-        let removed = self.memory.write().unwrap().remove(&request_id).is_some();
-
+        let _one_put_at_a_time = self.put_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(ref dir) = self.storage_dir {
             let path = dir.join(format!("{}.bin", request_id));
-            let _ = std::fs::remove_file(&path);
+            return std::fs::remove_file(&path).is_ok();
         }
-
-        removed
+        let mut memory = self.memory.write().unwrap();
+        let Some(old) = memory.inputs.remove(&request_id) else {
+            return false;
+        };
+        memory.bytes -= old.data.len() + ENTRY_OVERHEAD;
+        true
     }
 
-    /// Number of stored inputs
+    /// Number of stored inputs. A file-backed store counts its input files.
     pub fn len(&self) -> usize {
-        self.memory.read().unwrap().len()
+        let Some(ref dir) = self.storage_dir else {
+            return self.memory.read().unwrap().inputs.len();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.strip_suffix(".bin")
+                    .is_some_and(|id| id.parse::<u64>().is_ok())
+            })
+            .count()
     }
 
     /// Whether the store holds no inputs
     pub fn is_empty(&self) -> bool {
-        self.memory.read().unwrap().is_empty()
+        self.len() == 0
+    }
+
+    /// Hold the lock that puts take, as a put in progress would.
+    #[cfg(test)]
+    pub(crate) fn hold_puts(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.put_lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -400,6 +461,67 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         assert!(store.get(9).is_none());
+    }
+
+    #[test]
+    fn test_in_memory_store_refuses_inputs_past_its_limit() {
+        let store = InputStore::new().with_memory_limit(2 * (100 + ENTRY_OVERHEAD));
+        store.put(1, vec![1; 100]).unwrap();
+        store.put(2, vec![2; 100]).unwrap();
+
+        let err = store.put(3, vec![3; 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(store.get(3).is_none());
+        // Nothing was evicted to make room.
+        assert_eq!(store.get(1).unwrap().data, vec![1; 100]);
+        assert_eq!(store.get(2).unwrap().data, vec![2; 100]);
+
+        // Replacing an input is charged only the difference, and removing one
+        // frees its bytes.
+        store.put(2, vec![4; 100]).unwrap();
+        assert!(store.put(2, vec![4; 101]).is_err());
+        assert!(store.remove(1));
+        store.put(3, vec![3; 100]).unwrap();
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn test_file_backed_store_keeps_no_inputs_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InputStore::with_storage_dir(dir.path().to_path_buf())
+            .unwrap()
+            .with_memory_limit(0);
+        store.put(1, b"on disk only".to_vec()).unwrap();
+        assert_eq!(store.get(1).unwrap().data, b"on disk only");
+        assert!(store.memory.read().unwrap().inputs.is_empty());
+        assert_eq!(store.memory.read().unwrap().bytes, 0);
+        assert_eq!(store.len(), 1);
+
+        // The file is the only copy: get serves what is on disk.
+        std::fs::write(dir.path().join("1.bin"), b"replaced on disk").unwrap();
+        assert_eq!(store.get(1).unwrap().data, b"replaced on disk");
+        assert!(store.remove(1));
+        assert!(store.get(1).is_none());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn test_put_waits_for_a_put_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap();
+        let held = store.hold_puts();
+        std::thread::scope(|s| {
+            let put = s.spawn(|| store.put(5, b"second".to_vec()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                !put.is_finished(),
+                "the put did not wait for the one in progress"
+            );
+            assert!(!dir.path().join("5.bin").exists());
+            drop(held);
+            put.join().unwrap().unwrap();
+        });
+        assert_eq!(store.get(5).unwrap().data, b"second");
     }
 
     #[test]
