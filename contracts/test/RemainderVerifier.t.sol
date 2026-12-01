@@ -5417,6 +5417,17 @@ contract EventTestMockStylusVerifier {
     }
 }
 
+/// @notice Mock Stylus verifier that returns false
+contract EventTestMockStylusVerifierFalse {
+    function verifyDagProof(bytes calldata, bytes calldata, bytes calldata, bytes calldata)
+        external
+        pure
+        returns (bool)
+    {
+        return false;
+    }
+}
+
 /// @title DAGProofVerifiedEventTest
 /// @notice Tests that DAGProofVerified events are emitted by verifyDAGProof,
 ///         verifyDAGWithGroth16, and verifyDAGProofStylus.
@@ -5572,6 +5583,44 @@ contract DAGProofVerifiedEventTest is Test, DeployRemainderVerifierHelper {
 
         bool valid = verifier.verifyDAGProofStylus(proof, circuitHash, "", "");
         assertTrue(valid, "Stylus verification should succeed");
+    }
+
+    /// @notice When the Stylus verifier returns false, the event must carry valid = false
+    function test_verifyDAGProofStylus_false_emits_valid_false() public {
+        bytes32 circuitHash = bytes32(uint256(0xABCE));
+        GKRDAGVerifier.DAGCircuitDescription memory desc;
+        desc.numComputeLayers = 2;
+        desc.numInputLayers = 1;
+        desc.layerTypes = new uint8[](2);
+        desc.numSumcheckRounds = new uint256[](2);
+        desc.numSumcheckRounds[0] = 3;
+        desc.numSumcheckRounds[1] = 3;
+        desc.atomOffsets = new uint256[](3);
+        desc.atomOffsets[1] = 1;
+        desc.atomOffsets[2] = 2;
+        desc.atomTargetLayers = new uint256[](2);
+        desc.atomTargetLayers[0] = 1;
+        desc.atomTargetLayers[1] = 2;
+        desc.ptOffsets = new uint256[](3);
+        desc.ptData = new uint256[](0);
+        desc.inputIsCommitted = new bool[](1);
+        desc.inputIsCommitted[0] = true;
+        desc.atomCommitIdxs = new uint256[](2);
+        desc.oracleProductOffsets = new uint256[](3);
+        desc.oracleResultIdxs = new uint256[](0);
+        desc.oracleExprCoeffs = new uint256[](0);
+
+        verifier.registerDAGCircuit(circuitHash, abi.encode(desc), "stylus-false-event-test", bytes32(0));
+        verifier.setDAGStylusVerifier(circuitHash, address(new EventTestMockStylusVerifierFalse()));
+
+        // forge-lint: disable-next-line(unsafe-typecast)
+        bytes memory proof = abi.encodePacked(bytes4("REM1"), bytes32(0));
+
+        vm.expectEmit(true, false, false, true);
+        emit DAGProofVerified(circuitHash, false, "stylus");
+
+        bool valid = verifier.verifyDAGProofStylus(proof, circuitHash, "", "");
+        assertFalse(valid, "Stylus verification should return false");
     }
 }
 

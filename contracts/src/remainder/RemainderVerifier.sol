@@ -1224,7 +1224,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         GKRDAGVerifier.verifyInputLayers(ctx, sponge);
 
         valid = true;
-        _emitDAGProofVerified(circuitHash, "direct");
+        _emitDAGProofVerified(circuitHash, true, "direct");
     }
 
     // ========================================================================
@@ -1297,12 +1297,12 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
             );
             if (!ecValid) revert ProofVerificationFailed();
         }
-        _emitDAGProofVerified(circuitHash, "groth16");
+        _emitDAGProofVerified(circuitHash, true, "groth16");
     }
 
     /// @dev Emit DAGProofVerified (extracted to reduce stack depth in callers)
-    function _emitDAGProofVerified(bytes32 hash, string memory method) internal {
-        emit DAGProofVerified(hash, true, method);
+    function _emitDAGProofVerified(bytes32 hash, bool valid, string memory method) internal {
+        emit DAGProofVerified(hash, valid, method);
     }
 
     /// @dev Validate DAG circuit registration, proof format, generators
@@ -1480,7 +1480,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         bytes memory circuitDescData = _encodeFlatCircuitDesc(config.description);
 
         valid = _callStylusVerifier(stylusVerifier, proof, publicInputs, gensData, circuitDescData);
-        _emitDAGProofVerified(circuitHash, "stylus");
+        _emitDAGProofVerified(circuitHash, valid, "stylus");
     }
 
     /// @dev Call the Stylus verifier via staticcall
@@ -1560,7 +1560,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         }
 
         valid = _execHybridStylusGroth16(circuitHash, proof, publicInputs, gensData, ecGroth16Proof);
-        _emitDAGProofVerified(circuitHash, "stylus-groth16");
+        _emitDAGProofVerified(circuitHash, valid, "stylus-groth16");
     }
 
     /// @dev Execute hybrid Stylus+Groth16 verification.
@@ -1644,7 +1644,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         valid = _execHybridStylusGroth16Chunked(
             circuitHash, proof, publicInputs, gensData, ecGroth16Proofs, totalChunks, opsDigest
         );
-        _emitDAGProofVerified(circuitHash, "stylus-groth16-chunked");
+        _emitDAGProofVerified(circuitHash, valid, "stylus-groth16-chunked");
     }
 
     /// @dev Execute hybrid Stylus + chunked Groth16 verification.
@@ -2325,7 +2325,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         emit DAGBatchFinalizeProgress(sessionId, groupsDone, totalGroups);
         if (finalized) {
             emit DAGBatchFinalized(sessionId, session.circuitHash);
-            _emitDAGProofVerified(session.circuitHash, "batch");
+            _emitDAGProofVerified(session.circuitHash, true, "batch");
         }
     }
 

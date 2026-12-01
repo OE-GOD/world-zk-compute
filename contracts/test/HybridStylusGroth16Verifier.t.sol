@@ -1230,4 +1230,24 @@ contract ChunkedHybridVerificationTest is Test, DeployRemainderVerifierHelper {
         emit DAGProofVerified(circuitHash, true, "stylus-groth16-chunked");
         verifier.verifyDAGProofStylusGroth16Chunked(DUMMY_PROOF, circuitHash, hex"", hex"", _makeChunks(2), 2, 0);
     }
+
+    /// @notice When the Stylus step returns false, the event must say valid = false
+    function test_chunked_stylus_failure_emits_valid_false() public {
+        mockStylus.setResult(false, bytes32(0), hex"");
+        vm.expectEmit(true, false, false, true);
+        emit DAGProofVerified(circuitHash, false, "stylus-groth16-chunked");
+        bool valid =
+            verifier.verifyDAGProofStylusGroth16Chunked(DUMMY_PROOF, circuitHash, hex"", hex"", _makeChunks(1), 1, 0);
+        assertFalse(valid);
+    }
+
+    /// @notice Same for the non-chunked hybrid entry point
+    function test_hybrid_stylus_failure_emits_valid_false() public {
+        mockStylus.setResult(false, bytes32(0), hex"");
+        uint256[8] memory ecProof;
+        vm.expectEmit(true, false, false, true);
+        emit DAGProofVerified(circuitHash, false, "stylus-groth16");
+        bool valid = verifier.verifyDAGProofStylusGroth16(DUMMY_PROOF, circuitHash, hex"", hex"", ecProof);
+        assertFalse(valid);
+    }
 }
