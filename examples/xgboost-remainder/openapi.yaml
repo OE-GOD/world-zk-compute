@@ -55,13 +55,10 @@ info:
     end, using CPU, and its result is dropped.
 
     At most as many proofs run at once as the server's async runtime has
-    worker threads (one per CPU by default; a batch counts as one). Other
-    requests wait for a free slot, and the wait counts toward the
-    timeout: a request still waiting when its timeout expires gets the
-    same 504. A proof that timed out keeps its slot until it ends. Under
-    sustained overload this can turn every answer into a 504: a request
-    reaches a free slot with little of its timeout left, starts its proof,
-    times out, and keeps the slot until the proof ends.
+    worker threads (one per CPU by default; a batch counts as one). A
+    request that arrives when every slot is busy gets a 503 at once and
+    no proof is started. A proof that timed out keeps its slot until it
+    ends.
 
     ## CORS
 
@@ -201,12 +198,19 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
               example:
                 error: "Proof generation failed: witness computation error"
+        "503":
+          description: |
+            Every proof slot is busy. No proof was started; retry later.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: "all proof slots are busy; no proof was started, retry later"
         "504":
           description: |
             Proof generation exceeded the per-request timeout configured
-            via `--request-timeout` (default: 120 seconds), counting any
-            wait for a free proof slot (at most as many proofs run at once
-            as the server's runtime has worker threads). The proof keeps
+            via `--request-timeout` (default: 120 seconds). The proof keeps
             running on the server after this response; its result is dropped.
           content:
             application/json:
@@ -335,15 +339,22 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
               example:
                 error: "Proof failed: witness computation error"
+        "503":
+          description: |
+            Every proof slot is busy. No proof was started; retry later.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: "all proof slots are busy; no proof was started, retry later"
         "504":
           description: |
             Proof generation exceeded the per-request timeout configured
             via `--request-timeout` (default: 120 seconds). The timeout
-            applies to the entire batch, not individual items, and counts
-            any wait for a free proof slot (at most as many proofs run at
-            once as the server's runtime has worker threads; the batch takes
-            one). The batch keeps running on the server after this
-            response; its results are dropped.
+            applies to the entire batch, not individual items. The batch
+            keeps running on the server after this response; its results
+            are dropped.
           content:
             application/json:
               schema:

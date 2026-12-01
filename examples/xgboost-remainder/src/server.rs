@@ -12,9 +12,10 @@
 //! - **CORS**: Optional cross-origin support via `enable_cors` / `cors_origins`.
 //! - **Request timeout**: Per-request timeout on proof generation via `request_timeout_secs`.
 //!   Proofs run on the blocking thread pool, at most as many at once as the
-//!   async runtime has worker threads. A request waiting for its turn counts
-//!   toward the timeout. A proof cannot be cancelled: after a 504 it keeps
-//!   running to the end and its result is dropped.
+//!   async runtime has worker threads. A request that arrives while all of
+//!   them are busy is answered 503 at once instead of waiting. A proof cannot
+//!   be cancelled: after a 504 it keeps running to the end and its result is
+//!   dropped.
 
 use crate::abi_encode::encode_pedersen_gens;
 use crate::circuit::CachedProver;
@@ -32,7 +33,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, TryAcquireError};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Maximum number of requests in a single batch.
@@ -446,10 +447,14 @@ fn proof_permit_count() -> usize {
 /// in the server log: it can name internal values the client has no use for.
 const PROOF_PANIC_MESSAGE: &str = "proof generation panicked";
 
+/// Message sent to the client when every proof slot is taken.
+const PROOF_BUSY_MESSAGE: &str = "all proof slots are busy; no proof was started, retry later";
+
 /// Why a proof job gave no result.
 enum ProofJobError {
-    /// The request timeout passed first, while the job waited for a permit or
-    /// ran. A job that had started is still running.
+    /// No permit was free, so the job was not started.
+    Busy,
+    /// The request timeout passed while the job ran. The job is still running.
     TimedOut,
     /// The job returned an error, its blocking task was cancelled (only at
     /// runtime shutdown), or the permits were closed.
@@ -460,8 +465,13 @@ enum ProofJobError {
 
 /// Run a proof job on the blocking thread pool, under `timeout` unless it is zero.
 ///
-/// The job first waits for a permit from `permits`; the wait counts toward the
-/// timeout. Proving is CPU-bound and takes seconds. Run on an async worker it
+/// The job needs a permit from `permits`. It does not wait for one: when none
+/// is free it is not started and `Busy` is returned at once. Waiting requests
+/// would count the wait toward their timeout, so under sustained overload
+/// they would reach a slot with little time left, start a proof, time out and
+/// keep the slot, and every answer would be a 504.
+///
+/// Proving is CPU-bound and takes seconds. Run on an async worker it
 /// would stall every other request on that worker, and a timeout around it
 /// would never be checked, since the proof finishes before the timer is first
 /// polled. A blocking task cannot be cancelled: after a timeout it keeps
@@ -475,10 +485,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let run = async move {
-        let permit = permits.acquire_owned().await.map_err(|_closed| {
+    let permit = permits.try_acquire_owned().map_err(|e| match e {
+        TryAcquireError::NoPermits => ProofJobError::Busy,
+        TryAcquireError::Closed => {
             ProofJobError::Failed(anyhow::anyhow!("proof permits are closed"))
-        })?;
+        }
+    })?;
+    let run = async move {
         tokio::task::spawn_blocking(move || {
             // Released when the closure ends, that is when the proof ends,
             // also after the request has timed out.
@@ -518,6 +531,10 @@ fn join_error_to_job_error(err: tokio::task::JoinError) -> ProofJobError {
 /// The answer for a proof job of /prove or /prove/bundle that gave no result.
 fn single_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json<ErrorResponse>) {
     let (status, error) = match err {
+        ProofJobError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PROOF_BUSY_MESSAGE.to_string(),
+        ),
         ProofJobError::TimedOut => (
             StatusCode::GATEWAY_TIMEOUT,
             format!("Proof generation timed out after {}s", timeout.as_secs()),
@@ -537,6 +554,10 @@ fn single_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Jso
 /// The answer for a /prove/batch job that gave no result.
 fn batch_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json<ErrorResponse>) {
     let (status, error) = match err {
+        ProofJobError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PROOF_BUSY_MESSAGE.to_string(),
+        ),
         ProofJobError::TimedOut => (
             StatusCode::GATEWAY_TIMEOUT,
             format!(
@@ -559,8 +580,8 @@ fn batch_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json
 /// POST /prove -- generate a proof for the given features.
 ///
 /// Returns `X-Request-Duration` header with elapsed time in milliseconds.
-/// Returns 504 if waiting for a proof slot plus the proof take longer than the
-/// configured request timeout.
+/// Returns 503 at once if every proof slot is busy, and 504 if the proof takes
+/// longer than the configured request timeout.
 async fn prove_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProveRequest>,
@@ -613,8 +634,7 @@ type SingleProof = (Vec<u8>, Vec<u8>, Vec<u8>, Duration);
 
 /// Prove one feature vector on the blocking pool, under the request timeout.
 ///
-/// The proving time is measured inside the job, so it leaves out the wait for
-/// a permit.
+/// The proving time is measured inside the job.
 async fn prove_single(
     state: &Arc<AppState>,
     features: Vec<f64>,
@@ -637,8 +657,8 @@ async fn prove_single(
 
 /// POST /prove/bundle -- generate a self-contained ProofBundle JSON.
 ///
-/// Returns 504 if waiting for a proof slot plus the proof take longer than the
-/// configured request timeout.
+/// Returns 503 at once if every proof slot is busy, and 504 if the proof takes
+/// longer than the configured request timeout.
 async fn prove_bundle_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProveRequest>,
@@ -1051,7 +1071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proof_jobs_never_run_more_at_once_than_permits() {
+    async fn test_proof_jobs_never_run_more_at_once_than_permits_and_the_rest_are_busy() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let shared = permits(2);
         let running = Arc::new(AtomicUsize::new(0));
@@ -1068,14 +1088,20 @@ mod tests {
                 Ok(())
             }));
         }
+        let (mut done, mut busy) = (0, 0);
         while let Some(joined) = jobs.join_next().await {
-            assert!(matches!(joined.unwrap(), Ok(())));
+            match joined.unwrap() {
+                Ok(()) => done += 1,
+                Err(ProofJobError::Busy) => busy += 1,
+                Err(_) => panic!("expected a result or Busy"),
+            }
         }
+        assert_eq!((done, busy), (2, 4));
         assert_eq!(most_at_once.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn test_timed_out_job_keeps_its_permit_and_waiting_job_times_out() {
+    async fn test_timed_out_job_keeps_its_permit_and_next_job_is_refused_as_busy() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let shared = permits(1);
         let first = run_proof_job(shared.clone(), Duration::from_millis(50), || {
@@ -1090,18 +1116,16 @@ mod tests {
             "the timed-out job still runs and must still hold its permit"
         );
 
-        // A second job cannot start while the first runs; its timeout expires
-        // while it waits for the permit.
+        // A second job cannot start while the first runs; it is refused at
+        // once instead of waiting for the permit.
         let second_ran = Arc::new(AtomicBool::new(false));
         let flag = second_ran.clone();
-        let start = Instant::now();
         let second = run_proof_job(shared.clone(), Duration::from_millis(100), move || {
             flag.store(true, Ordering::SeqCst);
             Ok(())
         })
         .await;
-        assert!(matches!(second, Err(ProofJobError::TimedOut)));
-        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(matches!(second, Err(ProofJobError::Busy)));
         assert!(!second_ran.load(Ordering::SeqCst));
 
         // Once the first job ends, its permit is free again.
@@ -1110,6 +1134,33 @@ mod tests {
             .await
             .expect("the permit was not released when the job ended")
             .unwrap();
+    }
+
+    /// With every permit taken, a job is refused at once, also without a
+    /// timeout, and /prove, /prove/bundle and /prove/batch answer 503.
+    #[tokio::test]
+    async fn test_busy_proof_job_is_refused_at_once_with_503() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shared = permits(1);
+        let _taken = shared.clone().try_acquire_owned().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let job = run_proof_job(shared.clone(), Duration::ZERO, move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), job)
+            .await
+            .expect("the job waited for a permit instead of being refused");
+        assert!(matches!(result, Err(ProofJobError::Busy)));
+        assert!(!ran.load(Ordering::SeqCst));
+
+        let (status, Json(body)) = single_proof_error(ProofJobError::Busy, Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.error, PROOF_BUSY_MESSAGE);
+        let (status, Json(body)) = batch_proof_error(ProofJobError::Busy, Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.error, PROOF_BUSY_MESSAGE);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

@@ -99,10 +99,8 @@ A proof cannot be cancelled: it keeps running on the server after the 504
 and its result is dropped. `openapi.yaml` describes `/health`, `/prove` and
 `/prove/batch`; `/prove/bundle` is not in it yet. At most as many proofs run at
 once as the server's async runtime has worker threads (one per CPU by default);
-a request that waits for a free slot past its timeout gets the same 504. Under
-sustained overload this can turn every answer into a 504: a request reaches a
-free slot with little of its timeout left, starts its proof, times out, and
-keeps the slot until the proof ends.
+a request that arrives when every slot is busy gets a 503 at once and no proof
+is started. A proof that timed out keeps its slot until it ends.
 
 Supports XGBoost (`--model-format xgboost`) and LightGBM
 (`--model-format lightgbm`) JSON model files.
