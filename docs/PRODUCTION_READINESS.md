@@ -94,13 +94,15 @@ The operator loads config from a TOML file and/or environment variables. Env var
 | `PRECOMPUTE_BIN` | `precompute_bin` | `precompute_proof` | Path to ZK proof binary |
 | `NITRO_VERIFICATION` | `nitro_verification` | `false` | Verify Nitro attestation |
 | `EXPECTED_PCR0` | `expected_pcr0` | none | Expected enclave PCR0 value |
-| `ATTESTATION_CACHE_TTL` | `attestation_cache_ttl` | `300` (5 min) | Attestation cache TTL (seconds) |
+| `ATTESTATION_CACHE_TTL` | `attestation_cache_ttl` | `300` | Currently unused (attestation is verified at most once per process) |
 | `PROVER_URL` | `prover_url` | none | Warm prover HTTP service URL |
 | `METRICS_PORT` | `metrics_port` | `9090` | Health/metrics HTTP port |
 | `MAX_PROOF_RETRIES` | `max_proof_retries` | `3` | Proof generation retry count |
 | `PROOF_RETRY_DELAY_SECS` | `proof_retry_delay_secs` | `10` | Base retry delay (exponential backoff) |
 | `WEBHOOK_URL` | `webhook_url` | none | Slack-compatible webhook for alerts |
 | `DRY_RUN` | `dry_run` | `false` | Simulate without sending txs |
+
+`services/operator/config.example.toml` lists every key the file accepts, with its default. An unknown key in the file is an error.
 
 ### Multi-Model Registry (TOML)
 

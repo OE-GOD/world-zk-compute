@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Configuration for a single model in the registry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// Human-readable name for the model (used as key for --model flag).
     pub name: String,
@@ -25,8 +26,10 @@ fn default_model_format() -> String {
 /// Represents a TOML configuration file with all optional fields.
 ///
 /// Fields set here serve as defaults; environment variables always
-/// take precedence over values from the config file.
+/// take precedence over values from the config file. A key the file does not
+/// know is an error, so a misspelt key is reported instead of dropped.
 #[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     pub rpc_url: Option<String>,
     pub private_key: Option<String>,
@@ -58,9 +61,9 @@ pub struct ConfigFile {
     /// Path to the operator state file for crash recovery.
     /// Default: `./operator-state.json`.
     pub state_file: Option<String>,
-    /// Multiple TEEMLVerifier contract addresses to watch.
+    /// Extra TEEMLVerifier contract addresses.
     /// In TOML: `contracts = ["0x...", "0x..."]`
-    /// When set, takes precedence over `tee_verifier_address` for multi-contract watching.
+    /// Currently unused: `watch` uses `tee_verifier_address` only.
     #[serde(default)]
     pub contracts: Vec<String>,
     /// Total request timeout for enclave HTTP requests (seconds).
@@ -172,7 +175,9 @@ pub struct Config {
     pub nitro_verification: bool,
     /// Expected PCR0 value (optional, for strict verification).
     pub expected_pcr0: Option<String>,
-    /// Attestation cache TTL in seconds.
+    /// Attestation cache TTL in seconds. Has no effect at present: only
+    /// `submit` verifies attestation, once per process, so the cache entry
+    /// is never read again.
     pub attestation_cache_ttl: u64,
     /// Maximum age in seconds for a valid attestation document (default: 600 = 10 min).
     pub attestation_freshness_secs: u64,
@@ -198,7 +203,8 @@ pub struct Config {
     /// The watcher persists its progress here after each poll cycle so that it
     /// can resume from the same block after a restart.
     pub state_file: String,
-    /// All TEEMLVerifier contract addresses to watch.
+    /// TEEMLVerifier contract addresses from config. Currently unused: `watch`
+    /// uses `tee_verifier_address` only.
     /// Always contains at least one address (the primary `tee_verifier_address`).
     /// Built from: `CONTRACT_ADDRESSES` env var (comma-separated),
     /// or `contracts` array in TOML, falling back to `tee_verifier_address`.
@@ -1343,6 +1349,170 @@ private_key = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
             "Error should mention TOML parse failure, got: {}",
             err_msg
         );
+    }
+
+    #[test]
+    fn test_misspelt_key_is_rejected() {
+        let toml = "rpc_url = \"http://127.0.0.1:8545\"\nmetrics_bind_adr = \"0.0.0.0\"\n";
+        let err = ConfigFile::from_toml_str(toml).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field `metrics_bind_adr`"),
+            "error should name the unknown key, got: {err}"
+        );
+        assert!(
+            err.contains("line 2"),
+            "error should give the line, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_misspelt_model_key_is_rejected() {
+        let toml = "[[models]]\nname = \"a\"\npath = \"./a.json\"\nmodel_hsh = \"0x00\"\n";
+        let err = ConfigFile::from_toml_str(toml).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field `model_hsh`"),
+            "error should name the unknown key, got: {err}"
+        );
+    }
+
+    /// The example file with every `# key = value` line and the
+    /// `# [[models]]` header uncommented.
+    fn uncommented_example() -> String {
+        include_str!("../config.example.toml")
+            .lines()
+            .map(|line| {
+                let body = line.strip_prefix("# ").unwrap_or("");
+                let is_key = body.split_once(" = ").is_some_and(|(k, _)| {
+                    !k.is_empty()
+                        && k.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                });
+                if is_key || body == "[[models]]" {
+                    body
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_example_config_parses() {
+        ConfigFile::from_toml_str(include_str!("../config.example.toml"))
+            .expect("config.example.toml must parse as shipped");
+    }
+
+    #[test]
+    fn test_example_config_lists_every_key() {
+        // deny_unknown_fields rejects any listed key that does not exist; the
+        // asserts below fail for any key the example leaves out.
+        let cf = ConfigFile::from_toml_str(&uncommented_example())
+            .expect("config.example.toml with every key uncommented must parse");
+        let ConfigFile {
+            rpc_url,
+            private_key,
+            tee_verifier_address,
+            enclave_url,
+            model_path,
+            proofs_dir,
+            prover_stake,
+            precompute_bin,
+            nitro_verification,
+            expected_pcr0,
+            attestation_cache_ttl,
+            attestation_freshness_secs,
+            max_proof_retries,
+            proof_retry_delay_secs,
+            webhook_url,
+            retry_base_delay_ms,
+            retry_max_delay_ms,
+            models,
+            dry_run,
+            state_file,
+            contracts,
+            enclave_timeout_secs,
+            prover_timeout_secs,
+            escalation_timeout_secs,
+            prover_url,
+            metrics_port,
+            retry_max_attempts,
+            prover_max_retries,
+            prover_retry_delay_secs,
+            prover_retry_max_delay_secs,
+            metrics_bind_addr,
+            circuit_desc_dir,
+            proof_archive_dir,
+        } = cf;
+        assert!(rpc_url.is_some() && private_key.is_some() && tee_verifier_address.is_some());
+        assert!(enclave_url.is_some() && model_path.is_some() && proofs_dir.is_some());
+        assert!(prover_stake.is_some() && precompute_bin.is_some());
+        assert!(nitro_verification.is_some() && expected_pcr0.is_some());
+        assert!(attestation_cache_ttl.is_some() && attestation_freshness_secs.is_some());
+        assert!(max_proof_retries.is_some() && proof_retry_delay_secs.is_some());
+        assert!(webhook_url.is_some() && retry_base_delay_ms.is_some());
+        assert!(retry_max_delay_ms.is_some() && dry_run.is_some() && state_file.is_some());
+        assert!(!contracts.is_empty());
+        assert!(enclave_timeout_secs.is_some() && prover_timeout_secs.is_some());
+        assert!(escalation_timeout_secs.is_some() && prover_url.is_some());
+        assert!(metrics_port.is_some() && retry_max_attempts.is_some());
+        assert!(prover_max_retries.is_some() && prover_retry_delay_secs.is_some());
+        assert!(prover_retry_max_delay_secs.is_some() && metrics_bind_addr.is_some());
+        assert!(circuit_desc_dir.is_some() && proof_archive_dir.is_some());
+        assert_eq!(models.len(), 1);
+        assert!(models[0].model_hash.is_some());
+    }
+
+    #[test]
+    fn test_example_config_defaults_match_code() {
+        // The example documents the built-in defaults: loading it with every
+        // key set must give the same Config as loading an empty file. Only
+        // keys without a default (and the secret placeholders) are skipped.
+        const NO_DEFAULT: [&str; 7] = [
+            "private_key",
+            "tee_verifier_address",
+            "contracts",
+            "expected_pcr0",
+            "prover_url",
+            "webhook_url",
+            "[[models]]",
+        ];
+        let mut in_models = false;
+        let toml: String = uncommented_example()
+            .lines()
+            .filter(|line| {
+                if *line == "[[models]]" {
+                    in_models = true;
+                }
+                !in_models
+                    && !NO_DEFAULT
+                        .iter()
+                        .any(|k| line.starts_with(&format!("{k} =")))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let required = "private_key = \"0x0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                        tee_verifier_address = \"0x1111111111111111111111111111111111111111\"\n";
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        clear_all_env_vars();
+        for var in ["METRICS_BIND_ADDR", "CIRCUIT_DESC_DIR", "PROOF_ARCHIVE_DIR"] {
+            std::env::remove_var(var);
+        }
+        let load = |body: &str| {
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(format!("{required}{body}").as_bytes()).unwrap();
+            Config::from_env(Some(f.path().to_str().unwrap())).unwrap()
+        };
+        let from_example = format!("{:?}", load(&toml));
+        let from_defaults = format!("{:?}", load(""));
+        assert_eq!(from_example, from_defaults);
+    }
+
+    #[test]
+    fn test_sepolia_config_parses() {
+        ConfigFile::from_toml_str(include_str!("../config.sepolia.toml"))
+            .expect("config.sepolia.toml must parse");
     }
 
     #[test]

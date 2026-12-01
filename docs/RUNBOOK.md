@@ -1354,18 +1354,16 @@ The operator verifies enclave attestations when `NITRO_VERIFICATION=true`. Attes
 
 ### Attestation Cache TTL
 
-The operator caches verified attestation documents to avoid re-fetching on rapid successive submits. The cache TTL is configured by:
+`ATTESTATION_CACHE_TTL` currently has no effect. The operator keeps a per-process attestation cache, but only `submit` verifies attestation and it does so once per process, so every submit fetches and verifies a fresh document. The setting is still parsed and must be at most 86400:
 
 | Setting | Default | Source |
 |---------|---------|--------|
 | `ATTESTATION_CACHE_TTL` env var | 300 seconds | `services/operator/src/config.rs` |
 | `attestation_cache_ttl` in TOML | 300 seconds | Config file |
 
-When the cache expires, the next submit triggers a fresh attestation fetch and verification.
-
 ### What Happens When Attestation Expires
 
-1. **Cached attestation expires (normal operation):** The operator transparently re-fetches and re-verifies the attestation. No manual action needed. This happens automatically on the next submit when the cache age exceeds `ATTESTATION_CACHE_TTL`.
+1. **Each submit (normal operation):** The operator fetches and verifies a fresh attestation. No manual action needed.
 
 2. **Enclave attestation document too old (freshness check fails):** The operator receives a fresh document from the enclave on each fetch request, so freshness failures are rare. If they occur, it means the enclave is returning stale cached documents internally. Resolution: restart the enclave.
 
