@@ -155,6 +155,7 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
     constructor(address _stakingToken, uint256 _minStake, uint256 _slashBasisPoints) Ownable(msg.sender) {
         stakingToken = IERC20(_stakingToken);
         minStake = _minStake;
+        if (_slashBasisPoints > MAX_SLASH_BASIS_POINTS) revert SlashBasisPointsTooHigh();
         slashBasisPoints = _slashBasisPoints;
     }
 

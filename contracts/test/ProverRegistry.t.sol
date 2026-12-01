@@ -665,6 +665,12 @@ contract ProverRegistryTest is Test {
         registry.setSlashBasisPoints(5001);
     }
 
+    function testConstructorRejectsSlashAboveCap() public {
+        new ProverRegistry(address(token), MIN_STAKE, 5000);
+        vm.expectRevert(ProverRegistry.SlashBasisPointsTooHigh.selector);
+        new ProverRegistry(address(token), MIN_STAKE, 5001);
+    }
+
     function testSetSlashBasisPointsNonOwnerReverts() public {
         vm.prank(randomUser);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, randomUser));
