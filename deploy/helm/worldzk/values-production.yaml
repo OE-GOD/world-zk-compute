@@ -298,6 +298,7 @@ secrets:
   # -- indexer.postgres.enabled is true here, so the secret must hold DATABASE_URL.
   # With secrets.create: false, add that key to the externally managed secret;
   # databaseUrl is only used when the chart creates the secret.
+  # The URL should end in ?sslmode=require (or verify-full) so it cannot fall back to plaintext.
   databaseUrl: ""
 
 # =============================================================================

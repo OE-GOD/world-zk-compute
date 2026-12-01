@@ -934,7 +934,7 @@ The indexer uses **SQLite** (single-writer) and runs as **1 replica** with `Recr
 **To scale the indexer beyond 1 replica:**
 
 1. Migrate from SQLite to PostgreSQL (the `Storage` trait in `services/indexer/src/main.rs` is designed for swappable backends)
-2. Set `DB_TYPE=postgres` and `DATABASE_URL` to a PostgreSQL connection string
+2. Set `DB_TYPE=postgres` and `DATABASE_URL` to a PostgreSQL connection string (add `?sslmode=require` when the database is not on the same host)
 3. Switch deployment strategy to `RollingUpdate`
 4. Add replicas
 
@@ -1466,7 +1466,7 @@ The watchdog runs every 30 seconds and updates `GET /health/detailed`. If the wa
 | `WATCHDOG_ENABLED` | Enclave | `true` |
 | `DB_PATH` | Indexer | `./indexer.db` |
 | `DB_TYPE` | Indexer | `sqlite` |
-| `DATABASE_URL` | Indexer | (required if DB_TYPE=postgres) |
+| `DATABASE_URL` | Indexer | (required if DB_TYPE=postgres; add `?sslmode=require` for TLS) |
 | `POLL_INTERVAL_SECS` | Indexer | `12` |
 
 ### Essential Commands

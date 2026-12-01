@@ -862,7 +862,8 @@ variables:
   PORT                       Port to listen on (default 8081)
   DB_TYPE                    sqlite or postgres (default sqlite)
   DB_PATH                    SQLite database file (default ./indexer.db)
-  DATABASE_URL               Postgres URL, required when DB_TYPE=postgres
+  DATABASE_URL               Postgres URL, required when DB_TYPE=postgres;
+                             add ?sslmode=require (or verify-full) for TLS
   DB_MAX_CONNECTIONS, DB_MIN_CONNECTIONS, DB_ACQUIRE_TIMEOUT_SECS,
   DB_MAX_LIFETIME_SECS, DB_IDLE_TIMEOUT_SECS
                              Postgres connection pool

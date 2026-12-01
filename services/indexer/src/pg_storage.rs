@@ -7,7 +7,9 @@
 //! # Configuration
 //!
 //! Set `DB_TYPE=postgres` and `DATABASE_URL=postgres://user:pass@host/db` in the
-//! environment to activate this backend.
+//! environment to activate this backend. Add `?sslmode=require` to the URL to
+//! refuse plaintext connections (the default, `prefer`, falls back to
+//! plaintext); `sslmode=verify-full` also checks the server certificate.
 //!
 //! # Usage
 //!
@@ -907,6 +909,49 @@ mod tests {
     // -----------------------------------------------------------------------
     // Unit tests (no PostgreSQL instance required)
     // -----------------------------------------------------------------------
+
+    /// With `sslmode=require`, sqlx built with TLS sends the 8-byte
+    /// SSLRequest first. Built without TLS, it fails before sending
+    /// anything, so this test fails if the TLS feature is dropped.
+    #[tokio::test]
+    async fn test_sslmode_require_sends_ssl_request() {
+        use sqlx::postgres::PgConnectOptions;
+        use sqlx::ConnectOptions as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8];
+            let read = sock.read_exact(&mut buf).await.map(|_| buf);
+            // Answer "N" (no TLS) so the client stops here.
+            let _ = sock.write_all(b"N").await;
+            read
+        });
+
+        let opts: PgConnectOptions = format!("postgres://u:p@127.0.0.1:{port}/db?sslmode=require")
+            .parse()
+            .unwrap();
+        let err = opts
+            .connect()
+            .await
+            .expect_err("fake server never completes a handshake");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("without TLS support"),
+            "sqlx was built without TLS: {msg}"
+        );
+
+        let received = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server task timed out")
+            .unwrap()
+            .expect("client sent no SSLRequest");
+        // Length 8, then request code 80877103 (0x04d2162f).
+        assert_eq!(received, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+        assert!(msg.contains("server does not support TLS"), "{msg}");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_check_connectivity_gives_up_after_its_own_timeout_not_the_acquire_timeout() {
