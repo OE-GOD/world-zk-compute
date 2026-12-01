@@ -565,6 +565,13 @@ async fn cmd_health(client: &reqwest::Client, url: &str) -> Result<(), String> {
         }
     }
 
+    // The gateway answers 200 for every status, so the exit code comes from the body.
+    if status_str != "healthy" {
+        return Err(format!(
+            "gateway status is '{status_str}' ({healthy} of {total} services healthy)"
+        ));
+    }
+
     Ok(())
 }
 
@@ -797,6 +804,37 @@ mod tests {
             r#"{"verified":false,"receipt_id":"a84af8e4-46ba-4441-b86c-a683095c490d","error":"verification failed: sumcheck failed"}"#,
         );
         assert_eq!(cmd_verify(&client, &url, "some-id").await, Ok(false));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_fails_unless_gateway_is_healthy() {
+        let client = reqwest::Client::new();
+        let body = |status: &str, healthy: u32| {
+            format!(
+                r#"{{"status":"{status}","services":[{{"name":"generator","healthy":{},"response_ms":3}},{{"name":"registry","healthy":{},"response_ms":2}},{{"name":"verifier","healthy":true,"response_ms":2}}],"healthy_count":{healthy},"total_count":3}}"#,
+                healthy >= 3,
+                healthy >= 2
+            )
+        };
+
+        let (url, server) = serve_once("200 OK", &body("healthy", 3));
+        assert_eq!(cmd_health(&client, &url).await, Ok(()));
+        assert!(server.join().unwrap().starts_with("GET /health HTTP/1.1"));
+
+        // The gateway sends 200 for "degraded" and "unhealthy" too.
+        let (url, server) = serve_once("200 OK", &body("degraded", 2));
+        assert_eq!(
+            cmd_health(&client, &url).await.unwrap_err(),
+            "gateway status is 'degraded' (2 of 3 services healthy)"
+        );
+        server.join().unwrap();
+
+        let (url, server) = serve_once("200 OK", &body("unhealthy", 1));
+        assert_eq!(
+            cmd_health(&client, &url).await.unwrap_err(),
+            "gateway status is 'unhealthy' (1 of 3 services healthy)"
+        );
         server.join().unwrap();
     }
 
