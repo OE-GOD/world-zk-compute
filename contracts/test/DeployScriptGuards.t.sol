@@ -62,10 +62,11 @@ contract StylusHybridE2EScriptTest is Test {
         script.runWith(cfg);
     }
 
-    /// @dev scripts/stylus-groth16-hybrid-e2e.sh sets EC_GROTH16_PROOF_FILE to a file under
-    ///      <repo>/target and no EC_GROTH16_VERIFIER. foundry.toml lets scripts read only
-    ///      test/fixtures, so looking at that file would revert; the run must skip the hybrid step.
-    function test_stylusHybridE2E_skips_without_ec_verifier_when_proof_file_is_outside_readable_folder() public {
+    /// @dev scripts/stylus-groth16-hybrid-e2e.sh can set EC_GROTH16_PROOF_FILE to
+    ///      <repo>/target/ec_groth16_proof.json and no EC_GROTH16_VERIFIER. That file is usually
+    ///      missing then, and vm.isFile reverts on a missing file, so the run must skip the hybrid
+    ///      step without looking at it.
+    function test_stylusHybridE2E_skips_without_ec_verifier_without_reading_proof_file() public {
         HybridFailsStylusMock mock = new HybridFailsStylusMock();
         vm.setEnv("DEPLOYER_KEY", vm.toString(uint256(0xB0B)));
         vm.setEnv("STYLUS_VERIFIER", vm.toString(address(mock)));
