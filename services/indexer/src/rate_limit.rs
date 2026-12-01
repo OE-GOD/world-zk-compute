@@ -54,7 +54,7 @@ impl Default for RateLimitConfig {
 /// Configuration for trusted reverse proxies.
 ///
 /// When the peer (socket) IP matches a trusted proxy CIDR, the
-/// `X-Forwarded-For` / `X-Real-IP` headers are honoured. Otherwise
+/// `X-Forwarded-For` header is honoured. Otherwise
 /// only the socket address is used, preventing header-spoofing attacks.
 #[derive(Debug, Clone)]
 pub struct TrustedProxyConfig {
@@ -280,7 +280,9 @@ fn extract_client_ip<B>(req: &Request<B>, trusted_proxies: &TrustedProxyConfig) 
 /// them by the client. The first entry from the right that is not a trusted
 /// proxy is the client; what lies to its left is never used. An entry that
 /// is not a plain IP address, or a list made only of trusted proxies, gives
-/// the peer. `X-Real-IP` is read only when there is no `X-Forwarded-For`.
+/// the peer. `X-Real-IP` is never read: a proxy that passes the client's
+/// header through instead of setting it would let the client choose its
+/// address, and unlike `X-Forwarded-For` it carries no proxy-appended part.
 /// Without `ConnectInfo` the address is localhost.
 pub(crate) fn client_ip(
     peer_ip: Option<IpAddr>,
@@ -312,14 +314,6 @@ pub(crate) fn client_ip(
             }
         }
         return peer;
-    }
-
-    if let Some(real_ip) = headers.get("x-real-ip") {
-        if let Ok(value) = real_ip.to_str() {
-            if let Ok(ip) = value.trim().parse::<IpAddr>() {
-                return ip;
-            }
-        }
     }
     peer
 }
@@ -616,7 +610,9 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_ip_from_x_real_ip() {
+    fn test_x_real_ip_from_trusted_proxy_is_ignored() {
+        // A trusted proxy may pass a client's X-Real-IP through, so
+        // the header is not read; the request counts under the proxy.
         let trusted = TrustedProxyConfig::from_env_str("10.0.0.0/8");
 
         let mut req = Request::builder()
@@ -631,7 +627,7 @@ mod tests {
             )));
 
         let ip = extract_client_ip(&req, &trusted);
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
     }
 
     #[test]

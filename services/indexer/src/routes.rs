@@ -205,6 +205,17 @@ fn validate_query_params(filter: &ResultFilter) -> Result<(), (StatusCode, Json<
                 "after_id must be a hex string starting with 0x, got '{after_id}'"
             ));
         }
+        // The keyset cursor follows the default order only (block_number
+        // DESC, id ASC); with any other order it would repeat or skip rows.
+        let default_sort = matches!(filter.sort_by.as_deref(), None | Some("block_number"))
+            && matches!(filter.sort_order.as_deref(), None | Some("desc"));
+        if !default_sort {
+            violations.push(
+                "after_id only works with the default sort (sort_by=block_number, sort_order=desc); \
+                 use offset with other sorts"
+                    .to_string(),
+            );
+        }
     }
 
     if violations.is_empty() {
@@ -342,6 +353,24 @@ pub(crate) async fn handle_list_results(
         )
     };
 
+    // An unknown cursor would give an empty page that looks like the end
+    // of the list.
+    if let Some(ref after_id) = filter.after_id {
+        if state
+            .storage
+            .get_result(after_id)
+            .map_err(map_storage_err)?
+            .is_none()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("after_id '{after_id}' does not match any result"),
+                }),
+            ));
+        }
+    }
+
     // Get the total count of matching results (ignoring limit/offset/after_id).
     let total = state
         .storage
@@ -432,7 +461,15 @@ pub(crate) async fn handle_health(State(state): State<AppState>) -> impl IntoRes
             "degraded".to_string()
         },
         last_indexed_block: state.storage.get_last_indexed_block(),
-        total_results: state.storage.get_total_results(),
+        // Not counted when the storage reports itself unhealthy (the count
+        // would fail anyway). PgStorage always reports healthy, so with
+        // Postgres down this count still waits for the pool's acquire
+        // timeout.
+        total_results: if healthy {
+            state.storage.get_total_results()
+        } else {
+            0
+        },
     };
     if healthy {
         (StatusCode::OK, Json(body))
@@ -1576,8 +1613,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_after_id_valid_hex_accepted() {
+        let s = test_storage();
+        s.insert_result("0xabc123", "0xm", "0xi", "0xa", 1).unwrap();
         let app = build_app_with_key(
-            test_storage(),
+            s,
             test_broadcaster(),
             test_rate_limit_config(),
             TrustedProxyConfig::default(),
@@ -1589,14 +1628,66 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        // Should not get a 400 for format -- may get 200 with empty results
-        // since 0xabc123 doesn't exist, but the validation should pass.
         let resp = app.oneshot(req).await.unwrap();
-        assert_ne!(
+        assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             "valid hex after_id should not be rejected by validation"
         );
+    }
+
+    #[tokio::test]
+    async fn test_after_id_unknown_returns_400() {
+        // A cursor that names no result is an error, not an empty
+        // last page.
+        let app = build_app_with_key(
+            test_storage(),
+            test_broadcaster(),
+            test_rate_limit_config(),
+            TrustedProxyConfig::default(),
+            None,
+        );
+        let (status, _headers, body) =
+            get_with_headers(app, "/api/v1/results?after_id=0xabc123").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert!(
+            err.error.contains("does not match any result"),
+            "got: {}",
+            err.error
+        );
+    }
+
+    #[tokio::test]
+    async fn test_after_id_with_non_default_sort_returns_400() {
+        // The keyset cursor assumes block_number DESC, so after_id
+        // with another sort is refused; the default sort spelled out is fine.
+        let s = test_storage();
+        s.insert_result("0x01", "0xm", "0xi", "0xa", 1).unwrap();
+        let app = build_app_with_key(
+            s,
+            test_broadcaster(),
+            test_rate_limit_config(),
+            TrustedProxyConfig::default(),
+            None,
+        );
+        for q in [
+            "after_id=0x01&sort_order=asc",
+            "after_id=0x01&sort_by=status",
+            "after_id=0x01&sort_by=submitted_at&sort_order=desc",
+        ] {
+            let (status, _h, body) =
+                get_with_headers(app.clone(), &format!("/api/v1/results?{q}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert!(err.error.contains("default sort"), "{q}: {}", err.error);
+        }
+        let (status, _h, _b) = get_with_headers(
+            app,
+            "/api/v1/results?after_id=0x01&sort_by=block_number&sort_order=desc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

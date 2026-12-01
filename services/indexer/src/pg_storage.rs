@@ -730,7 +730,16 @@ impl PgStorage {
             .fetch_one(&self.pool)
             .await;
 
-        row.ok().and_then(|(c,)| u64::try_from(c).ok()).unwrap_or(0)
+        match row {
+            Ok((c,)) => u64::try_from(c).unwrap_or(0),
+            Err(e) => {
+                // The trait gives no way to return the error; log it so a 0
+                // is not mistaken for an empty table (/ready reports the
+                // outage through check_connectivity).
+                tracing::error!("get_total_results query failed - returning 0: {e}");
+                0
+            }
+        }
     }
 }
 
@@ -934,6 +943,56 @@ mod tests {
         };
 
         assert!(storage.check_connectivity().is_err());
+    }
+
+    /// A storage whose pool points at a port nothing listens on.
+    fn unreachable_storage() -> PgStorage {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_lazy("postgres://indexer:pw@127.0.0.1:1/indexer")
+            .unwrap();
+        PgStorage {
+            pool,
+            last_indexed_block: AtomicU64::new(0),
+        }
+    }
+
+    /// Collects what the `tracing` macros print on this thread until the
+    /// returned guard is dropped.
+    fn capture_logs() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Sink(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_get_total_results_logs_query_error() {
+        // A failed count is logged, not silently reported as 0 rows.
+        let (logs, _guard) = capture_logs();
+        assert_eq!(unreachable_storage().get_total_results(), 0);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("get_total_results query failed"),
+            "logs: {logs}"
+        );
     }
 
     /// Held by every test that sets or removes DB_TYPE: env vars are
