@@ -115,6 +115,30 @@ fn tee_ml_verifier_bindings_match_artifact() {
         "event",
         TEEMLVerifier::TEEMLVerifierEvents::SIGNATURES,
     );
+    assert_declared_in_artifact(
+        artifact,
+        "error",
+        TEEMLVerifier::TEEMLVerifierErrors::SIGNATURES,
+    );
+}
+
+/// Every error `TEEMLVerifier` can revert with is declared, so that no revert
+/// of it is left as an undecoded selector.
+#[test]
+fn tee_ml_verifier_declares_every_artifact_error() {
+    let declared: BTreeSet<&str> = TEEMLVerifier::TEEMLVerifierErrors::SIGNATURES
+        .iter()
+        .copied()
+        .collect();
+    let undeclared: Vec<String> =
+        artifact_signatures("TEEMLVerifier.sol/TEEMLVerifier.json", "error")
+            .into_iter()
+            .filter(|sig| !declared.contains(sig.as_str()))
+            .collect();
+    assert!(
+        undeclared.is_empty(),
+        "TEEMLVerifier errors the SDK does not declare: {undeclared:?}"
+    );
 }
 
 #[test]

@@ -1,13 +1,19 @@
 //! Ethereum client wrapper combining an RPC provider, wallet, and contract address.
 
 use std::fmt;
+use std::time::Duration;
 
 use alloy::network::{Ethereum, EthereumWallet};
 use alloy::primitives::{Address, B256};
 use alloy::providers::PendingTransactionBuilder;
 use alloy::rpc::types::TransactionReceipt;
 use alloy::signers::local::PrivateKeySigner;
+use anyhow::Context;
 use url::Url;
+
+/// How long an SDK method waits for the receipt of a transaction it sent,
+/// unless [`Client::with_receipt_timeout`] sets another limit.
+pub const DEFAULT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// SDK client wrapping an alloy provider, wallet, and contract address.
 pub struct Client {
@@ -15,6 +21,7 @@ pub struct Client {
     pub(crate) wallet: EthereumWallet,
     contract_address: Address,
     signer_address: Address,
+    receipt_timeout: Duration,
 }
 
 impl Client {
@@ -29,7 +36,21 @@ impl Client {
             wallet,
             contract_address: contract_address.parse()?,
             signer_address,
+            receipt_timeout: DEFAULT_RECEIPT_TIMEOUT,
         })
+    }
+
+    /// Set how long a method waits for the receipt of a transaction it sent
+    /// (default [`DEFAULT_RECEIPT_TIMEOUT`]). When the limit passes, the method
+    /// fails, but the transaction was sent and may still be mined.
+    pub fn with_receipt_timeout(mut self, timeout: Duration) -> Self {
+        self.receipt_timeout = timeout;
+        self
+    }
+
+    /// How long a method waits for the receipt of a transaction it sent.
+    pub fn receipt_timeout(&self) -> Duration {
+        self.receipt_timeout
     }
 
     /// Returns the contract address.
@@ -90,13 +111,25 @@ pub(crate) fn ensure_success(receipt: TransactionReceipt) -> anyhow::Result<Tran
 
 /// Waiting for a sent transaction the way every SDK method needs it.
 pub(crate) trait PendingTransactionExt {
-    /// Wait until the transaction is mined; fail if it reverted.
-    async fn get_successful_receipt(self) -> anyhow::Result<TransactionReceipt>;
+    /// Wait until the transaction is mined, for at most `timeout`; fail if it
+    /// reverted.
+    async fn get_successful_receipt(self, timeout: Duration) -> anyhow::Result<TransactionReceipt>;
 }
 
 impl PendingTransactionExt for PendingTransactionBuilder<Ethereum> {
-    async fn get_successful_receipt(self) -> anyhow::Result<TransactionReceipt> {
-        ensure_success(self.get_receipt().await?)
+    async fn get_successful_receipt(self, timeout: Duration) -> anyhow::Result<TransactionReceipt> {
+        let tx_hash = *self.tx_hash();
+        let receipt = self
+            .with_timeout(Some(timeout))
+            .get_receipt()
+            .await
+            .with_context(|| {
+                format!(
+                    "waiting for the receipt of transaction {tx_hash} failed \
+                     (limit {timeout:?}); it was sent and may still be mined"
+                )
+            })?;
+        ensure_success(receipt)
     }
 }
 

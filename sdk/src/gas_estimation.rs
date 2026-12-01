@@ -835,7 +835,7 @@ impl<'a> RpcGasEstimator<'a> {
             )
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         // Extract session ID from event log
@@ -879,7 +879,7 @@ impl<'a> RpcGasEstimator<'a> {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
         }
 
@@ -909,7 +909,7 @@ impl<'a> RpcGasEstimator<'a> {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
 
             finalize_count += 1;
@@ -935,7 +935,7 @@ impl<'a> RpcGasEstimator<'a> {
             .cleanupDAGBatchSession(session_id)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         // Sum totals

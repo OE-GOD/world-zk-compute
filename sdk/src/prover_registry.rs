@@ -167,7 +167,7 @@ impl ProverRegistryClient {
             .register(stake, endpoint.to_string())
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -186,7 +186,7 @@ impl ProverRegistryClient {
             .deactivate()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -204,7 +204,7 @@ impl ProverRegistryClient {
             .reactivate()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -227,7 +227,7 @@ impl ProverRegistryClient {
             .addStake(amount)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -245,7 +245,7 @@ impl ProverRegistryClient {
             .withdrawStake(amount)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -399,7 +399,7 @@ impl ProverRegistryClient {
             .setMinStake(min_stake)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -418,7 +418,7 @@ impl ProverRegistryClient {
             .setSlashBasisPoints(bps)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -438,7 +438,7 @@ impl ProverRegistryClient {
             .setSlasher(slasher, authorized)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -465,7 +465,7 @@ impl ProverRegistryClient {
             .slash(prover, reason.to_string())
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -488,7 +488,7 @@ impl ProverRegistryClient {
             .recordSuccess(prover, reward)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
