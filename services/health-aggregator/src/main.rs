@@ -11,7 +11,7 @@
 //!   PORT: listen port (default 8090)
 //!   POLL_INTERVAL_SECS: check interval (default 30)
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,8 +20,9 @@ use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServiceStatus {
+    // Only the configured name is shown: /status is unauthenticated, and the
+    // URL or the client's error text may name internal hosts or credentials.
     name: String,
-    url: String,
     healthy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_ms: Option<u64>,
@@ -50,7 +51,6 @@ async fn check_service(client: &reqwest::Client, name: &str, url: &str) -> Servi
     match result {
         Ok(resp) if resp.status().is_success() => ServiceStatus {
             name: name.to_string(),
-            url: url.to_string(),
             healthy: true,
             response_ms: Some(start.elapsed().as_millis() as u64),
             error: None,
@@ -58,7 +58,6 @@ async fn check_service(client: &reqwest::Client, name: &str, url: &str) -> Servi
         },
         Ok(resp) => ServiceStatus {
             name: name.to_string(),
-            url: url.to_string(),
             healthy: false,
             response_ms: Some(start.elapsed().as_millis() as u64),
             error: Some(format!("HTTP {}", resp.status())),
@@ -66,12 +65,22 @@ async fn check_service(client: &reqwest::Client, name: &str, url: &str) -> Servi
         },
         Err(e) => ServiceStatus {
             name: name.to_string(),
-            url: url.to_string(),
             healthy: false,
             response_ms: None,
-            error: Some(e.to_string()),
+            error: Some(error_kind(&e).to_string()),
             last_checked: now,
         },
+    }
+}
+
+/// A short description of a failed check that carries no URL or address.
+fn error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connection failed"
+    } else {
+        "request failed"
     }
 }
 
@@ -80,7 +89,28 @@ fn chrono_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    format!("{}Z", secs)
+    rfc3339_utc(secs)
+}
+
+/// Format seconds since the Unix epoch as an RFC 3339 UTC timestamp
+/// (`YYYY-MM-DDTHH:MM:SSZ`), using the days-to-civil-date conversion from
+/// Howard Hinnant's date algorithms.
+fn rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 async fn status_handler(State(store): State<StatusStore>) -> Json<AggregatedStatus> {
@@ -88,7 +118,10 @@ async fn status_handler(State(store): State<StatusStore>) -> Json<AggregatedStat
     let services: Vec<ServiceStatus> = statuses.values().cloned().collect();
     let healthy_count = services.iter().filter(|s| s.healthy).count();
     let total_count = services.len();
-    let overall = if healthy_count == total_count {
+    let overall = if total_count == 0 {
+        // Nothing has been checked yet.
+        "unknown"
+    } else if healthy_count == total_count {
         "healthy"
     } else if healthy_count > 0 {
         "degraded"
@@ -104,13 +137,23 @@ async fn status_handler(State(store): State<StatusStore>) -> Json<AggregatedStat
     })
 }
 
-async fn health_handler(State(store): State<StatusStore>) -> Json<serde_json::Value> {
+/// 200 only when every service has been checked and is healthy; 503 when
+/// any is not, or before the first check has finished.
+async fn health_handler(State(store): State<StatusStore>) -> (StatusCode, Json<serde_json::Value>) {
     let statuses = store.read().await;
-    let all_healthy = statuses.values().all(|s| s.healthy);
-    Json(serde_json::json!({
-        "status": if all_healthy || statuses.is_empty() { "ok" } else { "degraded" },
-        "services": statuses.len(),
-    }))
+    let all_healthy = !statuses.is_empty() && statuses.values().all(|s| s.healthy);
+    let code = if all_healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(serde_json::json!({
+            "status": if all_healthy { "ok" } else { "degraded" },
+            "services": statuses.len(),
+        })),
+    )
 }
 
 fn parse_services(env_val: &str) -> Vec<(String, String)> {
@@ -205,6 +248,80 @@ mod tests {
     fn test_parse_empty() {
         let services = parse_services("");
         assert!(services.is_empty());
+    }
+
+    fn store_with(healthy: &[bool]) -> StatusStore {
+        let map = healthy
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| {
+                let name = format!("svc{i}");
+                let status = ServiceStatus {
+                    name: name.clone(),
+                    healthy: h,
+                    response_ms: None,
+                    error: None,
+                    last_checked: chrono_now(),
+                };
+                (name, status)
+            })
+            .collect();
+        Arc::new(RwLock::new(map))
+    }
+
+    #[tokio::test]
+    async fn test_health_is_503_unless_every_service_is_healthy() {
+        // /health used to answer 200 whatever the services said.
+        let (code, body) = health_handler(State(store_with(&[true, true]))).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body.0["status"], "ok");
+
+        let (code, body) = health_handler(State(store_with(&[true, false]))).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["status"], "degraded");
+
+        // Nothing checked yet is not healthy either.
+        let (code, _) = health_handler(State(store_with(&[]))).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        let Json(status) = status_handler(State(store_with(&[]))).await;
+        assert_eq!(status.overall, "unknown");
+    }
+
+    #[tokio::test]
+    async fn test_failed_check_does_not_leak_url_or_error_text() {
+        // /status is unauthenticated; it must not show the
+        // configured URL (host, credentials, query) or the client's error.
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let status = check_service(
+            &client,
+            "operator",
+            "http://admin:s3cret@127.0.0.1:1/internal?key=k3y",
+        )
+        .await;
+        assert!(!status.healthy);
+        let json = serde_json::to_string(&status).unwrap();
+        for leak in ["s3cret", "k3y", "127.0.0.1", "internal", "http"] {
+            assert!(!json.contains(leak), "{leak} in {json}");
+        }
+        assert_eq!(status.name, "operator");
+        assert_eq!(status.error.as_deref(), Some("connection failed"));
+    }
+
+    #[test]
+    fn test_last_checked_is_rfc3339() {
+        // Was "<epoch seconds>Z".
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(rfc3339_utc(1_764_460_800), "2025-11-30T00:00:00Z");
+        assert_eq!(rfc3339_utc(4_102_444_800), "2100-01-01T00:00:00Z");
+        let now = chrono_now();
+        assert_eq!(now.len(), 20, "{now}");
+        assert!(now.starts_with("20") && now.ends_with('Z'), "{now}");
+        assert_eq!(&now[10..11], "T", "{now}");
     }
 
     #[test]
