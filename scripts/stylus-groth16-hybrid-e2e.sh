@@ -390,7 +390,7 @@ fi
 
 echo ""
 echo "  --- Reference ---"
-echo "  Solidity (direct):  ~198M gas in 1 tx, or ~336M gas in 16 batch txs"
+echo "  Solidity (direct):  ~198M gas in 1 tx, or ~336M gas over 16 batch txs with the earlier 8-layer batches"
 echo "  Stylus (full):      ~207M gas (not measured in this repo; 1 transaction, over 30M)"
 echo "  Hybrid:             1 transaction; its gas is shown above when the hybrid step ran"
 echo "    - Groth16:        ~230K (estimate, not measured; grows with the public-input count)"

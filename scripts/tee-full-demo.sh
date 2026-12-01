@@ -269,7 +269,7 @@ CIRCUIT_HASH=$(python3 -c "import json; d=json.load(open('$PROOF_OUTPUT')); prin
 PUBLIC_INPUTS=$(python3 -c "import json; d=json.load(open('$PROOF_OUTPUT')); print(d['public_inputs_hex'])")
 GENS_HEX=$(python3 -c "import json; d=json.load(open('$PROOF_OUTPUT')); print(d['gens_hex'])")
 
-log "  Calling resolveDispute (ZK verification ~254M gas)..."
+log "  Calling resolveDispute (ZK verification about 198M gas)..."
 cast send "$TEE_VERIFIER" \
     "resolveDispute(bytes32,bytes,bytes32,bytes,bytes)" \
     "$RESULT_ID" "$PROOF_HEX" "$CIRCUIT_HASH" "$PUBLIC_INPUTS" "$GENS_HEX" \

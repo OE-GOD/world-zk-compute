@@ -342,8 +342,8 @@ contract TEEMLVerifier is ITEEMLVerifier, UUPSUpgradeable, Pausable, ReentrancyG
 
     /// @inheritdoc ITEEMLVerifier
     /// @dev Routes to either Stylus (WASM) or Solidity verification based on useStylusVerifier.
-    ///      Stylus path: verifyDAGProofStylus(bytes,bytes32,bytes,bytes) — ~5-25M gas (single tx).
-    ///      Solidity path: verifyDAGProof(bytes,bytes32,bytes,bytes) — >254M gas (Arbitrum single tx).
+    ///      Stylus path: verifyDAGProofStylus(bytes,bytes32,bytes,bytes) — ~5-25M gas (estimate, not measured; single tx).
+    ///      Solidity path: verifyDAGProof(bytes,bytes32,bytes,bytes) — about 198M gas (Arbitrum single tx).
     ///      Uses call (not staticcall) so RemainderVerifier can emit events.
     ///      Reentrancy is prevented by the nonReentrant modifier.
     function resolveDispute(

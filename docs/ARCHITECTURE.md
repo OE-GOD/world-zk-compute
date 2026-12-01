@@ -267,7 +267,7 @@ The GKR+Hyrax proof is ABI-encoded and contains:
 | `submitResult()` | ~50K | ECDSA verification + storage |
 | `challenge()` | ~50K | Bond escrow + storage update |
 | `finalize()` | ~30K | Stake return |
-| `resolveDispute()` | ~254M | Full GKR DAG proof (needs Arbitrum or batching) |
+| `resolveDispute()` | about 198M | Full GKR DAG proof (needs Arbitrum or batching) |
 | Batch verify (19 txs + optional cleanup) | 8.6-27.7M each (measured, Anvil) | Fits within 30M block gas limit |
 | Groth16 hybrid | ~51M | Groth16 verification of EC checks |
 

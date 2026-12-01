@@ -171,8 +171,8 @@ contract DeployFullStack is Script {
         console.log("");
         console.log("Dispute Verification Modes:");
         console.log("  1. Solidity (direct GKR):  ~198M gas in one tx, or 19 txs via DAGBatchVerifier");
-        console.log("  2. Stylus WASM (full):     ~207M gas, 1 tx (exceeds 30M block limit)");
-        console.log("  3. Hybrid Stylus+Groth16:  ~3-6M gas, 1 tx (within 30M block limit)");
+        console.log("  2. Stylus WASM (full):     ~207M gas (estimate, not measured), 1 tx (exceeds 30M block limit)");
+        console.log("  3. Hybrid Stylus+Groth16:  ~3-6M gas (estimate, not measured), 1 tx (within 30M block limit)");
         console.log("");
         console.log("Next steps:");
         console.log(

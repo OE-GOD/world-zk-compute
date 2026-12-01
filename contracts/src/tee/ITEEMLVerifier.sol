@@ -219,8 +219,8 @@ interface ITEEMLVerifier {
     function extendDisputeWindow(bytes32 resultId) external;
 
     /// @notice Toggle Stylus (WASM) verifier routing for dispute resolution. Owner only.
-    /// @dev When enabled, resolveDispute() calls verifyDAGProofStylus() (~5-25M gas)
-    ///      instead of verifyDAGProof() (>254M gas). Only relevant on Arbitrum.
+    /// @dev When enabled, resolveDispute() calls verifyDAGProofStylus() (~5-25M gas, estimate, not measured)
+    ///      instead of verifyDAGProof() (about 198M gas). Only relevant on Arbitrum.
     /// @param _enabled True to route disputes through the Stylus verifier
     function setUseStylusVerifier(bool _enabled) external;
 
@@ -249,7 +249,7 @@ interface ITEEMLVerifier {
 
     /// @notice Toggle Stylus+Groth16 hybrid verification for dispute resolution. Owner only.
     /// @dev When enabled, resolveDisputeHybrid() can be called to use the hybrid path
-    ///      (~3-6M gas) combining Stylus WASM transcript replay with Groth16 EC checks.
+    ///      (~3-6M gas, estimate, not measured) combining Stylus WASM transcript replay with Groth16 EC checks.
     /// @param _enabled True to enable the hybrid Stylus+Groth16 path
     function setUseStylusGroth16(bool _enabled) external;
 

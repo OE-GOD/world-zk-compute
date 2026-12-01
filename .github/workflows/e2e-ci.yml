@@ -41,7 +41,7 @@ jobs:
 
   # ── Job 2: TEE Dispute Path ──────────────────────────────────────────────
   # Deploys RemainderVerifier + TEEMLVerifier, submits result, challenges it,
-  # then resolves the dispute with a real ZK proof (~254M gas). Requires
+  # then resolves the dispute with a real ZK proof (about 198M gas). Requires
   # high gas-limit Anvil and the DAG fixture file.
   tee-dispute:
     name: TEE Dispute E2E

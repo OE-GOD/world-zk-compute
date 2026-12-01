@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # Uses the phase1a_dag_fixture.json which contains a valid GKR proof for
 # an 88-layer XGBoost circuit. The resolveDispute() call forwards to
-# RemainderVerifier.verifyDAGProof() which needs >254M gas.
+# RemainderVerifier.verifyDAGProof() which needs about 198M gas.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -230,8 +230,8 @@ ADMIN_BAL_BEFORE=$(cast balance "$ADMIN_ADDR" --rpc-url "$RPC_URL")
 # shellcheck disable=SC2034
 CHALLENGER_BAL_BEFORE=$(cast balance "$CHALLENGER_ADDR" --rpc-url "$RPC_URL")
 
-# Call resolveDispute — this triggers verifyDAGProof (>254M gas)
-log "  Calling resolveDispute (this may take a while — ZK verification ~254M gas)..."
+# Call resolveDispute — this triggers verifyDAGProof (about 198M gas)
+log "  Calling resolveDispute (this may take a while — ZK verification about 198M gas)..."
 # The script reads the fixture itself: Linux refuses a command-line argument longer
 # than 128 KB, and the proof hex is longer, so cast send cannot take it.
 DEPLOYER_KEY="$ADMIN_KEY" TEE_VERIFIER="$TEE_VERIFIER" RESULT_ID="$RESULT_ID" \

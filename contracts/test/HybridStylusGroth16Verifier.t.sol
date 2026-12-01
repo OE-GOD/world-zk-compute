@@ -1103,8 +1103,8 @@ contract ChunkedHybridGasProfileTest is Test, DeployRemainderVerifierHelper {
             emit log_named_uint("8 chunks total", gasUsed);
         }
 
-        emit log("vs Solidity DAG direct: ~254M gas");
-        emit log("Target: 3-6M gas for single-tx chunked hybrid");
+        emit log("vs Solidity DAG direct: about 198M gas");
+        emit log("Target: 3-6M gas for single-tx chunked hybrid (estimate, not measured)");
     }
 }
 

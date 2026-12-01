@@ -9,7 +9,7 @@
 
 ## 1. System Overview
 
-World ZK Compute provides verifiable ML inference for on-chain applications. An ML model (currently XGBoost tree ensembles) runs inside a Trusted Execution Environment (AWS Nitro enclave). The enclave signs each inference result with ECDSA. The signed result is submitted on-chain via the `TEEMLVerifier` contract, which accepts it after a challenge window. If any party disputes the result, the dispute is resolved by a cryptographic proof (GKR+Hyrax zero-knowledge proof verified on-chain via `RemainderVerifier`). This two-tier design provides low-cost happy-path verification (about 304K gas measured: `submitResult` 249,780 + `finalize` 53,888) with a mathematically sound fallback (~3-6M gas hybrid; about 198M gas direct, `eth_estimateGas` for the phase1a fixture on Anvil) that does not depend on hardware trust.
+World ZK Compute provides verifiable ML inference for on-chain applications. An ML model (currently XGBoost tree ensembles) runs inside a Trusted Execution Environment (AWS Nitro enclave). The enclave signs each inference result with ECDSA. The signed result is submitted on-chain via the `TEEMLVerifier` contract, which accepts it after a challenge window. If any party disputes the result, the dispute is resolved by a cryptographic proof (a GKR+Hyrax proof verified on-chain via `RemainderVerifier`; see the README status note for its open issues). This two-tier design provides low-cost happy-path verification (about 304K gas measured: `submitResult` 249,780 + `finalize` 53,888) with a proof-based fallback (~3-6M gas hybrid, estimate, not measured; about 198M gas direct, `eth_estimateGas` for the phase1a fixture on Anvil) that does not depend on hardware trust.
 
 ---
 
@@ -210,7 +210,7 @@ The contract and prover code have not undergone a formal third-party security au
 
 ### 6.3 Gas Costs Limit On-Chain Verification
 
-Direct GKR+Hyrax verification costs about 198M gas for the phase1a fixture (`eth_estimateGas` on Anvil), exceeding Ethereum L1's 30M block gas limit. The batch verifier splits it into 19 transactions (plus an optional cleanup), each measured under 30M (largest 27.7M gas). Ethereum mainnet also caps a single transaction at 16,777,216 gas (EIP-7825, since the Fusaka upgrade), and most batch steps are above that, so the batch path does not fit mainnet either. The hybrid Stylus+Groth16 path is quoted at ~3-6M gas. `RemainderVerifier` is 136,142 bytes of runtime bytecode, over the 24,576-byte contract size limit of Ethereum mainnet and Sepolia, Arbitrum One and Arbitrum Sepolia, World Chain and World Chain Sepolia, so it cannot be deployed on any of them; `TEEMLVerifier` alone can.
+Direct GKR+Hyrax verification costs about 198M gas for the phase1a fixture (`eth_estimateGas` on Anvil), exceeding Ethereum L1's 30M block gas limit. The batch verifier splits it into 19 transactions (plus an optional cleanup), each measured under 30M (largest 27.7M gas). Ethereum mainnet also caps a single transaction at 16,777,216 gas (EIP-7825, since the Fusaka upgrade), and most batch steps are above that, so the batch path does not fit mainnet either. The hybrid Stylus+Groth16 path is quoted at ~3-6M gas (estimate, not measured). `RemainderVerifier` is 136,142 bytes of runtime bytecode, over the 24,576-byte contract size limit of Ethereum mainnet and Sepolia, Arbitrum One and Arbitrum Sepolia, World Chain and World Chain Sepolia, so it cannot be deployed on any of them; `TEEMLVerifier` alone can.
 
 **Implication:** On-chain dispute resolution is expensive. The economic security model requires that the prover stake (0.1 ETH) exceeds the ZK proof generation cost for disputes to be economically rational.
 
@@ -259,6 +259,6 @@ The enclave's legacy EIP-191 attestation signs an extended payload including `ch
 |---|---|---|---|---|
 | TEE happy path | ~304K (`submitResult` 249,780 + `finalize` 53,888) | TEE hardware + admin | No (submit + finalize) | Active |
 | Direct GKR+Hyrax (Solidity) | ~198M (phase1a fixture) | Math only | Yes, on a local chain only (see 6.3) | E2E tested |
-| Hybrid Stylus+Groth16 | ~3-6M | Math + Groth16 setup | Yes | E2E tested |
+| Hybrid Stylus+Groth16 | ~3-6M (estimate, not measured) | Math + Groth16 setup | Yes | Unit tested with mock verifiers; E2E scripts skip the hybrid step without an EC verifier |
 | DAG Batch (multi-tx) | 8.6-27.7M/tx (measured) | Math only | No (19 txs + optional cleanup) | E2E tested |
-| Stylus WASM (direct) | ~5-25M | Math only | Yes (Arbitrum) | E2E tested |
+| Stylus WASM (direct) | ~5-25M (estimate, not measured) | Math only | Yes (Arbitrum) | E2E tested |
