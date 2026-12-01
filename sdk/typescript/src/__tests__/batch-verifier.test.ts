@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { BatchVerifier, DAGBatchVerifier, ProgressTracker, BatchVerificationCancelledError } from '../batch-verifier';
 import type { ProgressEvent } from '../batch-verifier-types';
+import { toEventSelector } from 'viem';
 import type { PublicClient, WalletClient, Transport, Chain } from 'viem';
+
+const SESSION_STARTED_TOPIC = toEventSelector('DAGBatchSessionStarted(bytes32,bytes32,uint256)');
+// Another 3-topic event of the same contract (sessionId, circuitHash indexed)
+const BATCH_FINALIZED_TOPIC = toEventSelector('DAGBatchFinalized(bytes32,bytes32)');
 
 // ─── ProgressTracker unit tests ───
 
@@ -343,7 +348,7 @@ describe('BatchVerifier.verifyBatch cancellation', () => {
         status: 'success',
         gasUsed: 1_000n,
         blockNumber: 1n,
-        logs: [{ address: contract, topics: ['0x01', sessionId, circuitHash], data: '0x' }],
+        logs: [{ address: contract, topics: [SESSION_STARTED_TOPIC, sessionId, circuitHash], data: '0x' }],
       })),
     };
     const walletClient = {
@@ -470,6 +475,8 @@ type Hex = `0x${string}`;
 const MOCK_CONTRACT: Hex = '0x1111111111111111111111111111111111111111';
 const MOCK_CIRCUIT_HASH: Hex = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const MOCK_PROOF: Hex = '0xdeadbeef';
+const MOCK_PUBLIC_INPUTS: Hex = '0x0102';
+const MOCK_GENS: Hex = '0x0304';
 const MOCK_TX_HASH: Hex = '0x0000000000000000000000000000000000000000000000000000000000001234';
 const MOCK_SESSION_ID: Hex = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const MOCK_SENDER: Hex = '0x2222222222222222222222222222222222222222';
@@ -508,7 +515,7 @@ function makeReceipt(hash: Hex, gasUsed = 1_000_000n, sessionId?: Hex) {
         {
           address: MOCK_CONTRACT,
           topics: [
-            '0xevent_sig' as Hex,
+            SESSION_STARTED_TOPIC,
             sessionId,
             MOCK_CIRCUIT_HASH,
           ],
@@ -550,12 +557,55 @@ describe('DAGBatchVerifier', () => {
       makeReceipt(MOCK_TX_HASH, 5_000_000n, MOCK_SESSION_ID),
     );
 
-    const result = await verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF);
+    const result = await verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
 
     expect(result.sessionId).toBe(MOCK_SESSION_ID);
     expect(result.txHash).toBe(MOCK_TX_HASH);
     expect(mocks.writeContractFn).toHaveBeenCalledOnce();
     expect(mocks.waitForTransactionReceiptFn).toHaveBeenCalledWith({ hash: MOCK_TX_HASH });
+  });
+
+  it('startVerification sends proof, circuit hash, public inputs and generators', async () => {
+    mocks.writeContractFn.mockResolvedValueOnce(MOCK_TX_HASH);
+    mocks.waitForTransactionReceiptFn.mockResolvedValueOnce(
+      makeReceipt(MOCK_TX_HASH, 5_000_000n, MOCK_SESSION_ID),
+    );
+
+    await verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
+
+    const call = mocks.writeContractFn.mock.calls[0][0] as { functionName: string; args: unknown[] };
+    expect(call.functionName).toBe('startDAGBatchVerify');
+    expect(call.args).toEqual([MOCK_PROOF, MOCK_CIRCUIT_HASH, MOCK_PUBLIC_INPUTS, MOCK_GENS]);
+  });
+
+  it('startVerification skips a 3-topic log of another event from the same contract', async () => {
+    const otherSession: Hex = `0x${'cc'.repeat(32)}`;
+    const receipt = makeReceipt(MOCK_TX_HASH, 5_000_000n, MOCK_SESSION_ID);
+    receipt.logs.unshift({
+      address: MOCK_CONTRACT,
+      topics: [BATCH_FINALIZED_TOPIC, otherSession, MOCK_CIRCUIT_HASH],
+      data: '0x',
+    });
+    mocks.writeContractFn.mockResolvedValueOnce(MOCK_TX_HASH);
+    mocks.waitForTransactionReceiptFn.mockResolvedValueOnce(receipt);
+
+    const result = await verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
+    expect(result.sessionId).toBe(MOCK_SESSION_ID);
+  });
+
+  it('startVerification throws when only another event was emitted', async () => {
+    const receipt = makeReceipt(MOCK_TX_HASH, 5_000_000n);
+    receipt.logs.push({
+      address: MOCK_CONTRACT,
+      topics: [BATCH_FINALIZED_TOPIC, MOCK_SESSION_ID, MOCK_CIRCUIT_HASH],
+      data: '0x',
+    });
+    mocks.writeContractFn.mockResolvedValueOnce(MOCK_TX_HASH);
+    mocks.waitForTransactionReceiptFn.mockResolvedValueOnce(receipt);
+
+    await expect(
+      verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS),
+    ).rejects.toThrow('DAGBatchSessionStarted event not found');
   });
 
   it('startVerification throws on reverted transaction', async () => {
@@ -566,7 +616,7 @@ describe('DAGBatchVerifier', () => {
     });
 
     await expect(
-      verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF),
+      verifier.startVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS),
     ).rejects.toThrow('startVerification reverted');
   });
 
@@ -586,7 +636,7 @@ describe('DAGBatchVerifier', () => {
       makeReceipt(continueTxHash, 20_000_000n),
     );
 
-    const result = await verifier.continueVerification(MOCK_SESSION_ID, MOCK_PROOF);
+    const result = await verifier.continueVerification(MOCK_SESSION_ID, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
 
     expect(result.txHash).toBe(continueTxHash);
     expect(result.batchIdx).toBe(2);
@@ -604,7 +654,7 @@ describe('DAGBatchVerifier', () => {
     ]);
 
     await expect(
-      verifier.continueVerification(MOCK_SESSION_ID, MOCK_PROOF),
+      verifier.continueVerification(MOCK_SESSION_ID, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS),
     ).rejects.toThrow('does not exist');
   });
 
@@ -624,7 +674,7 @@ describe('DAGBatchVerifier', () => {
       34n,
     ]);
 
-    const result = await verifier.finalizeVerification(MOCK_SESSION_ID, MOCK_PROOF);
+    const result = await verifier.finalizeVerification(MOCK_SESSION_ID, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
 
     expect(result.txHash).toBe(finalizeTxHash);
     expect(result.isComplete).toBe(true);
@@ -646,7 +696,7 @@ describe('DAGBatchVerifier', () => {
       16n,
     ]);
 
-    const result = await verifier.finalizeVerification(MOCK_SESSION_ID, MOCK_PROOF);
+    const result = await verifier.finalizeVerification(MOCK_SESSION_ID, MOCK_PROOF, MOCK_PUBLIC_INPUTS, MOCK_GENS);
 
     expect(result.isComplete).toBe(false);
   });
@@ -665,7 +715,8 @@ describe('DAGBatchVerifier', () => {
 
     expect(session).not.toBeNull();
     expect(session!.circuitHash).toBe(MOCK_CIRCUIT_HASH);
-    expect(session!.sender).toBe(MOCK_SENDER);
+    // The getter returns no creator; the caller's address must not be reported as one.
+    expect(session).not.toHaveProperty('sender');
     expect(session!.nextBatchIdx).toBe(5);
     expect(session!.finalized).toBe(false);
   });
@@ -754,6 +805,8 @@ describe('DAGBatchVerifier', () => {
     const result = await verifier.runFullVerification(
       MOCK_CIRCUIT_HASH,
       MOCK_PROOF,
+      MOCK_PUBLIC_INPUTS,
+      MOCK_GENS,
       onProgress,
     );
 
@@ -763,6 +816,17 @@ describe('DAGBatchVerifier', () => {
     expect(result.txHashes[1]).toBe(continueTx0);
     expect(result.txHashes[2]).toBe(continueTx1);
     expect(result.txHashes[3]).toBe(finalizeTx);
+
+    // Every call carries the public inputs and generators
+    const sentArgs = mocks.writeContractFn.mock.calls.map(
+      (c) => (c as unknown as [{ functionName: string; args: unknown[] }])[0],
+    );
+    expect(sentArgs.map((a) => [a.functionName, ...a.args.slice(-2)])).toEqual([
+      ['startDAGBatchVerify', MOCK_PUBLIC_INPUTS, MOCK_GENS],
+      ['continueDAGBatchVerify', MOCK_PUBLIC_INPUTS, MOCK_GENS],
+      ['continueDAGBatchVerify', MOCK_PUBLIC_INPUTS, MOCK_GENS],
+      ['finalizeDAGBatchVerify', MOCK_PUBLIC_INPUTS, MOCK_GENS],
+    ]);
 
     // Check gas accounting: 5M + 20M + 20M + 10M = 55M
     expect(result.gasUsed).toBe(55_000_000n);
@@ -805,7 +869,12 @@ describe('DAGBatchVerifier', () => {
     );
 
     // Should not throw even without progress callback
-    const result = await verifier.runFullVerification(MOCK_CIRCUIT_HASH, MOCK_PROOF);
+    const result = await verifier.runFullVerification(
+      MOCK_CIRCUIT_HASH,
+      MOCK_PROOF,
+      MOCK_PUBLIC_INPUTS,
+      MOCK_GENS,
+    );
 
     expect(result.txHashes).toHaveLength(2); // start + finalize
     expect(result.gasUsed).toBe(15_000_000n);

@@ -3,6 +3,7 @@ import {
   createWalletClient,
   http,
   encodeFunctionData,
+  toEventSelector,
   type PublicClient,
   type WalletClient,
   type TransactionReceipt,
@@ -28,6 +29,28 @@ const GROUPS_PER_FINALIZE_BATCH = 16;
 const DEFAULT_GAS_LIMIT = 30_000_000n;
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_DELAY_MS = 2000;
+
+const SESSION_STARTED_TOPIC = toEventSelector(
+  'DAGBatchSessionStarted(bytes32,bytes32,uint256)',
+);
+
+/**
+ * Return the session id (topics[1]) of the DAGBatchSessionStarted log that
+ * `contractAddress` emitted in `receipt`. Logs of other events, including other
+ * 3-topic events of the same contract, are skipped by their topic0.
+ */
+function findSessionStartedId(receipt: TransactionReceipt, contractAddress: Hex): Hex {
+  for (const log of receipt.logs) {
+    if (
+      log.topics.length === 3 &&
+      log.topics[0]?.toLowerCase() === SESSION_STARTED_TOPIC &&
+      log.address.toLowerCase() === contractAddress.toLowerCase()
+    ) {
+      return log.topics[1] as Hex;
+    }
+  }
+  throw new Error('DAGBatchSessionStarted event not found in transaction receipt');
+}
 
 /**
  * Tracks timing for completed steps to estimate time remaining.
@@ -641,26 +664,16 @@ export class BatchVerifier {
   }
 
   private extractSessionIdFromLogs(receipt: TransactionReceipt): Hex {
-    // Find DAGBatchSessionStarted event: 3 topics (signature + sessionId + circuitHash)
-    for (const log of receipt.logs) {
-      if (log.topics.length === 3 && log.address.toLowerCase() === this.contractAddress.toLowerCase()) {
-        // topics[1] is the indexed sessionId
-        return log.topics[1] as Hex;
-      }
-    }
-
-    throw new Error(
-      'DAGBatchSessionStarted event not found in transaction receipt',
-    );
+    return findSessionStartedId(receipt, this.contractAddress);
   }
 }
 
 /**
  * Session state for a DAG batch verification, as returned by getSession().
+ * The on-chain getter does not return the session's creator, so neither does this.
  */
 export interface DAGBatchSession {
   circuitHash: Hex;
-  sender: Hex;
   nextBatchIdx: number;
   totalBatches: number;
   finalized: boolean;
@@ -685,7 +698,7 @@ export interface DAGBatchSession {
  *
  * const verifier = new DAGBatchVerifier(publicClient, walletClient, contractAddress);
  *
- * const result = await verifier.runFullVerification(circuitHash, proof, (step, idx) => {
+ * const result = await verifier.runFullVerification(circuitHash, proof, publicInputs, gensData, (step, idx) => {
  *   console.log(`${step} batch ${idx}`);
  * });
  * console.log(`Gas used: ${result.gasUsed}`);
@@ -710,17 +723,21 @@ export class DAGBatchVerifier {
    * Start a new DAG batch verification session.
    *
    * Sends the startDAGBatchVerify transaction and extracts the session ID
-   * from the emitted DAGBatchSessionStarted event.
+   * from the emitted DAGBatchSessionStarted event. `publicInputs` and `gensData`
+   * are the same values BatchVerifier takes (see BatchVerifyInput); pass the same
+   * ones to every call of a session.
    */
   async startVerification(
     circuitHash: Hex,
     proof: Hex,
+    publicInputs: Hex,
+    gensData: Hex,
   ): Promise<{ sessionId: Hex; txHash: Hex }> {
     const hash = await this.walletClient.writeContract({
       address: this.contractAddress,
       abi: batchVerifierAbi,
       functionName: 'startDAGBatchVerify',
-      args: [proof, circuitHash, '0x' as Hex, '0x' as Hex],
+      args: [proof, circuitHash, publicInputs, gensData],
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any);
 
@@ -741,6 +758,8 @@ export class DAGBatchVerifier {
   async continueVerification(
     sessionId: Hex,
     proof: Hex,
+    publicInputs: Hex,
+    gensData: Hex,
   ): Promise<{ txHash: Hex; batchIdx: number }> {
     // Read current batch index before sending the transaction.
     const sessionBefore = await this.getSession(sessionId);
@@ -753,7 +772,7 @@ export class DAGBatchVerifier {
       address: this.contractAddress,
       abi: batchVerifierAbi,
       functionName: 'continueDAGBatchVerify',
-      args: [sessionId, proof, '0x' as Hex, '0x' as Hex],
+      args: [sessionId, proof, publicInputs, gensData],
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any);
 
@@ -773,12 +792,14 @@ export class DAGBatchVerifier {
   async finalizeVerification(
     sessionId: Hex,
     proof: Hex,
+    publicInputs: Hex,
+    gensData: Hex,
   ): Promise<{ txHash: Hex; isComplete: boolean }> {
     const hash = await this.walletClient.writeContract({
       address: this.contractAddress,
       abi: batchVerifierAbi,
       functionName: 'finalizeDAGBatchVerify',
-      args: [sessionId, proof, '0x' as Hex, '0x' as Hex],
+      args: [sessionId, proof, publicInputs, gensData],
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
     } as any);
 
@@ -816,7 +837,6 @@ export class DAGBatchVerifier {
 
     return {
       circuitHash,
-      sender: this.walletClient.account?.address as Hex ?? '0x0' as Hex,
       nextBatchIdx: Number(result[1]),
       totalBatches: Number(result[2]),
       finalized: result[3],
@@ -834,6 +854,8 @@ export class DAGBatchVerifier {
   async runFullVerification(
     circuitHash: Hex,
     proof: Hex,
+    publicInputs: Hex,
+    gensData: Hex,
     onProgress?: (step: string, batchIdx: number) => void,
   ): Promise<{ txHashes: Hex[]; gasUsed: bigint }> {
     const txHashes: Hex[] = [];
@@ -841,7 +863,12 @@ export class DAGBatchVerifier {
 
     // Step 1: Start
     onProgress?.('start', 0);
-    const { sessionId, txHash: startHash } = await this.startVerification(circuitHash, proof);
+    const { sessionId, txHash: startHash } = await this.startVerification(
+      circuitHash,
+      proof,
+      publicInputs,
+      gensData,
+    );
     txHashes.push(startHash);
     const startReceipt = await this.client.getTransactionReceipt({ hash: startHash });
     totalGas += startReceipt.gasUsed;
@@ -853,7 +880,12 @@ export class DAGBatchVerifier {
 
     for (let i = startBatchIdx; i < totalBatches; i++) {
       onProgress?.('continue', i);
-      const continueResult = await this.continueVerification(sessionId, proof);
+      const continueResult = await this.continueVerification(
+        sessionId,
+        proof,
+        publicInputs,
+        gensData,
+      );
       txHashes.push(continueResult.txHash);
       const continueReceipt = await this.client.getTransactionReceipt({ hash: continueResult.txHash });
       totalGas += continueReceipt.gasUsed;
@@ -868,7 +900,12 @@ export class DAGBatchVerifier {
         throw new Error(`Finalize loop exceeded ${MAX_FINALIZE_ITERATIONS} iterations — aborting`);
       }
       onProgress?.('finalize', finalizeIdx);
-      const finalizeResult = await this.finalizeVerification(sessionId, proof);
+      const finalizeResult = await this.finalizeVerification(
+        sessionId,
+        proof,
+        publicInputs,
+        gensData,
+      );
       txHashes.push(finalizeResult.txHash);
       const finalizeReceipt = await this.client.getTransactionReceipt({ hash: finalizeResult.txHash });
       totalGas += finalizeReceipt.gasUsed;
@@ -915,15 +952,7 @@ export class DAGBatchVerifier {
   }
 
   private extractSessionId(receipt: TransactionReceipt): Hex {
-    for (const log of receipt.logs) {
-      if (
-        log.topics.length === 3 &&
-        log.address.toLowerCase() === this.contractAddress.toLowerCase()
-      ) {
-        return log.topics[1] as Hex;
-      }
-    }
-    throw new Error('DAGBatchSessionStarted event not found in transaction receipt');
+    return findSessionStartedId(receipt, this.contractAddress);
   }
 }
 
