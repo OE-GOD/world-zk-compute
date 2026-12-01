@@ -33,10 +33,12 @@
 //! | `GENERATOR_URL`    | Base URL of the proof generator          | `http://localhost:3002`  |
 //! | `GATEWAY_PORT`     | Port the gateway listens on              | `8080`                   |
 //! | `GATEWAY_API_KEYS` | Comma-separated API keys (optional)      | (none = no auth)         |
+//! | `GATEWAY_WEBHOOK_ALLOW_PRIVATE` | `1`, `true` or `yes` lets webhooks target loopback, private and link-local addresses and local names (development, private networks) | (refused) |
 
 mod docs;
 mod logging;
 mod metering;
+mod outbound;
 mod webhooks;
 
 use std::collections::HashMap;
@@ -584,7 +586,9 @@ fn build_state(config: GatewayConfig) -> GatewayState {
         config: Arc::new(config),
         client,
         metering: Arc::new(metering::MeteringStore::new()),
-        webhooks: Arc::new(webhooks::WebhookStore::new()),
+        webhooks: Arc::new(webhooks::WebhookStore::with_policy(outbound::flag_enabled(
+            env::var("GATEWAY_WEBHOOK_ALLOW_PRIVATE").ok().as_deref(),
+        ))),
     }
 }
 

@@ -581,6 +581,12 @@ pub async fn register_webhook(
             Json(serde_json::json!({"error": "url is required"})),
         ));
     }
+    if let Err(reason) = state.webhooks.check_url(&req.url) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": reason})),
+        ));
+    }
     let id = state.webhooks.register(&req.url, req.events);
     Ok((
         StatusCode::CREATED,
@@ -1170,7 +1176,7 @@ mod tests {
 
         // Register.
         let register_req = serde_json::json!({
-            "url": "http://127.0.0.1:9/hook",
+            "url": "https://hooks.example.com/hook",
             "events": ["proof.verified"],
         });
         let req = Request::builder()
@@ -1192,7 +1198,7 @@ mod tests {
         let json = body_json(resp).await;
         assert_eq!(json["count"], 1);
         assert_eq!(json["webhooks"][0]["id"], webhook_id);
-        assert_eq!(json["webhooks"][0]["url"], "http://127.0.0.1:9/hook");
+        assert_eq!(json["webhooks"][0]["url"], "https://hooks.example.com/hook");
 
         // Delete, then delete again.
         for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
@@ -1203,6 +1209,33 @@ mod tests {
                 .unwrap();
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), expected);
+        }
+
+        let req = Request::get("/webhooks").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(body_json(resp).await["count"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_webhook_register_refuses_internal_urls() {
+        let state = make_test_state();
+        let app = crate::build_app_with_state(state);
+
+        for url in [
+            "http://127.0.0.1:9/hook",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://localhost:8080/",
+            "ftp://example.com/hook",
+        ] {
+            let body = serde_json::json!({ "url": url });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/webhooks")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&body).unwrap()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
         }
 
         let req = Request::get("/webhooks").body(Body::empty()).unwrap();

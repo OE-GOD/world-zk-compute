@@ -7,7 +7,8 @@
 //! receivers to verify authenticity.
 //!
 //! Delivery uses fire-and-forget spawned tasks with exponential backoff retry
-//! (up to 3 attempts).
+//! (up to 3 attempts). Which URLs are accepted, and how they are sent to, is
+//! set in [`crate::outbound`].
 //!
 //! # Endpoints
 //!
@@ -34,9 +35,6 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Maximum number of delivery attempts per webhook event.
 const MAX_ATTEMPTS: u32 = 3;
-
-/// HTTP request timeout for each delivery attempt.
-const DELIVERY_TIMEOUT_SECS: u64 = 10;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -107,30 +105,27 @@ pub struct WebhookError {
 pub struct WebhookStore {
     hooks: RwLock<HashMap<String, WebhookRegistration>>,
     client: reqwest::Client,
+    allow_private: bool,
 }
 
 impl WebhookStore {
+    /// A store that refuses local, private and reserved targets.
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(DELIVERY_TIMEOUT_SECS))
-            .build()
-            .expect("failed to build webhook HTTP client");
+        Self::with_policy(false)
+    }
 
+    /// A store that allows local and private targets when `allow_private`.
+    pub fn with_policy(allow_private: bool) -> Self {
         Self {
             hooks: RwLock::new(HashMap::new()),
-            client,
+            client: crate::outbound::client(allow_private),
+            allow_private,
         }
     }
 
-    /// Create a new `WebhookStore` with a custom `reqwest::Client` (useful for
-    /// testing with mocked servers).
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn with_client(client: reqwest::Client) -> Self {
-        Self {
-            hooks: RwLock::new(HashMap::new()),
-            client,
-        }
+    /// Check a URL against this store's target policy.
+    pub fn check_url(&self, url: &str) -> Result<(), String> {
+        crate::outbound::check_url(url, self.allow_private).map(|_| ())
     }
 
     /// Register a new webhook. Returns the full registration record.
@@ -191,6 +186,7 @@ impl WebhookStore {
 
         for hook in matching {
             let client = self.client.clone();
+            let allow_private = self.allow_private;
             let payload = WebhookPayload {
                 event: event.to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
@@ -198,7 +194,7 @@ impl WebhookStore {
             };
 
             tokio::spawn(async move {
-                deliver_with_retry(&client, &hook, &payload).await;
+                deliver_with_retry(&client, &hook, &payload, allow_private).await;
             });
         }
     }
@@ -220,6 +216,7 @@ async fn deliver_with_retry(
     client: &reqwest::Client,
     hook: &WebhookRegistration,
     payload: &WebhookPayload,
+    allow_private: bool,
 ) {
     let body = match serde_json::to_vec(payload) {
         Ok(b) => b,
@@ -234,6 +231,15 @@ async fn deliver_with_retry(
     let url = url_origin(&hook.url);
 
     for attempt in 0..MAX_ATTEMPTS {
+        if let Err(reason) = crate::outbound::check_url(&hook.url, allow_private) {
+            tracing::warn!(
+                webhook_id = %hook.id,
+                url = %url,
+                reason = %reason,
+                "webhook not sent: target refused"
+            );
+            return;
+        }
         let mut request = client
             .post(&hook.url)
             .header("Content-Type", "application/json")
@@ -358,13 +364,8 @@ pub async fn register_handler(
         ));
     }
 
-    if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(WebhookError {
-                error: "url must start with http:// or https://".to_string(),
-            }),
-        ));
+    if let Err(error) = store.check_url(&req.url) {
+        return Err((StatusCode::BAD_REQUEST, Json(WebhookError { error })));
     }
 
     // Validate events.
@@ -744,7 +745,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let store = Arc::new(WebhookStore::new());
+        let store = Arc::new(WebhookStore::with_policy(true));
         store
             .register(
                 &format!("{}/hook", mock_server.uri()),
@@ -773,7 +774,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let store = Arc::new(WebhookStore::new());
+        let store = Arc::new(WebhookStore::with_policy(true));
         store
             .register(
                 &format!("{}/hook", mock_server.uri()),
@@ -806,7 +807,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let store = Arc::new(WebhookStore::new());
+        let store = Arc::new(WebhookStore::with_policy(true));
         store
             .register(
                 &format!("{}/hook", mock_server.uri()),
@@ -837,7 +838,7 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let store = Arc::new(WebhookStore::new());
+        let store = Arc::new(WebhookStore::with_policy(true));
         store
             .register(
                 &format!("{}/hook", mock_server.uri()),
@@ -870,6 +871,90 @@ mod tests {
         let body = &requests[0].body;
         let expected_sig = compute_signature(b"test-secret", body).unwrap();
         assert_eq!(sig_str, format!("sha256={expected_sig}"));
+    }
+
+    #[tokio::test]
+    async fn test_register_webhook_refuses_internal_urls() {
+        let store = Arc::new(WebhookStore::new());
+        let app = webhook_app(store.clone());
+
+        for url in [
+            "http://127.0.0.1:9/hook",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://localhost:8080/",
+            "http://10.0.0.5/",
+        ] {
+            let body = serde_json::json!({ "url": url, "events": ["proof.created"] });
+            let resp = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/v1/webhooks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_string(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        }
+        assert!(store.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fire_rechecks_the_target_before_sending() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        // Stored without the registration check, as a hook whose target
+        // became internal would be.
+        let store = Arc::new(WebhookStore::new());
+        store
+            .register(
+                &format!("{}/hook", mock_server.uri()),
+                vec!["proof.created".to_string()],
+                None,
+            )
+            .await;
+        store.fire("proof.created", serde_json::json!({})).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn test_fire_does_not_follow_redirects() {
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+        let redirector = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("Location", format!("{}/", target.uri())),
+            )
+            .mount(&redirector)
+            .await;
+
+        let store = Arc::new(WebhookStore::with_policy(true));
+        store
+            .register(
+                &format!("{}/hook", redirector.uri()),
+                vec!["proof.created".to_string()],
+                None,
+            )
+            .await;
+        store.fire("proof.created", serde_json::json!({})).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(redirector.received_requests().await.unwrap().len(), 1);
     }
 
     /// Log output written while `f` runs on this thread.
@@ -932,7 +1017,7 @@ mod tests {
         ));
 
         let client = reqwest::Client::new();
-        let logs = capture_logs(deliver_with_retry(&client, &hook, &test_payload())).await;
+        let logs = capture_logs(deliver_with_retry(&client, &hook, &test_payload(), true)).await;
 
         assert!(logs.contains("webhook delivered"), "{logs}");
         assert!(logs.contains(&mock_server.uri()), "{logs}");
@@ -952,7 +1037,7 @@ mod tests {
         ));
 
         let client = reqwest::Client::new();
-        let logs = capture_logs(deliver_with_retry(&client, &hook, &test_payload())).await;
+        let logs = capture_logs(deliver_with_retry(&client, &hook, &test_payload(), true)).await;
 
         assert!(logs.contains("webhook delivery failed after"), "{logs}");
         assert!(logs.contains(&format!("http://127.0.0.1:{port}")), "{logs}");
