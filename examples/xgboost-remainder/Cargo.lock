@@ -931,7 +931,7 @@ dependencies = [
 [[package]]
 name = "frontend"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?branch=main#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
+source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "anyhow",
  "ark-serialize",
@@ -1347,7 +1347,7 @@ dependencies = [
 [[package]]
 name = "hyrax"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?branch=main#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
+source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "anyhow",
  "ark-std",
@@ -1638,7 +1638,7 @@ checksum = "6800badb6cb2082ffd7b6a67e6125bb39f18782f793520caee8cb8846be06112"
 [[package]]
 name = "ligero"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?branch=main#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
+source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "ark-bn254",
  "ark-ff",
@@ -2331,7 +2331,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 [[package]]
 name = "remainder"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?branch=main#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
+source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "anyhow",
  "approx",
@@ -2691,7 +2691,7 @@ dependencies = [
 [[package]]
 name = "shared-types"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?branch=main#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
+source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "anyhow",
  "ark-std",
