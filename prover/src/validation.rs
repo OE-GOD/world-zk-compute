@@ -7,10 +7,14 @@
 //!   they are spelled, and a list of internal hostnames are rejected)
 //!
 //! It also has the size-capped body read that the fetch paths share
-//! ([`read_body_capped`]). The private-input fetch checks its URL here; the
-//! other fetch paths (public inputs, program ELFs) do not.
+//! ([`read_body_capped`]) and the checked fetch of a URL taken from a request
+//! or the program registry ([`fetch_checked_url`]). The private-input fetch,
+//! the public-input fetches and the program ELF download check their URL
+//! here; the IPFS gateway requests, whose URLs come from the configuration,
+//! do not.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -374,6 +378,55 @@ pub async fn read_body_capped(
     Ok(body)
 }
 
+/// Largest body taken by [`fetch_checked_url`] callers that have no limit of
+/// their own: the validator's input size limit
+pub fn max_fetch_size() -> usize {
+    ValidationConfig::default().max_input_size
+}
+
+/// HTTP client for URLs checked with [`Validator::validate_url`]: requests
+/// time out after `timeout`, and a redirect is not followed, since it would
+/// send the request to a host that was never checked
+pub fn checked_url_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// GET `url` with `client` and read at most `max` bytes of the answer
+/// ([`read_body_capped`]). An answer that is not a success, a redirect
+/// included, is an error.
+pub async fn get_capped(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+) -> anyhow::Result<Vec<u8>> {
+    // The error of a failed request names the URL, whose path can hold a key
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if !response.status().is_success() {
+        anyhow::bail!("HTTP error: {}", response.status());
+    }
+    read_body_capped(response, max).await
+}
+
+/// Fetch an https URL that a request or the program registry gave: the URL
+/// is checked with [`Validator::validate_url`] before any request is made,
+/// then fetched with [`checked_url_client`] and [`get_capped`]
+pub async fn fetch_checked_url(
+    url: &str,
+    timeout: Duration,
+    max: usize,
+) -> anyhow::Result<Vec<u8>> {
+    Validator::new().validate_url(url)?;
+    let client = checked_url_client(timeout)?;
+    get_capped(&client, url, max).await
+}
+
 /// Input validator
 pub struct Validator {
     config: ValidationConfig,
@@ -538,6 +591,64 @@ impl Default for Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{serve_http_responses, HttpResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // ===== Checked fetch =====
+
+    #[tokio::test]
+    async fn test_get_capped_refuses_body_over_limit() {
+        let addr = serve_http_responses(|_| HttpResponse::new(200, vec![0; 1000])).await;
+        let client = checked_url_client(Duration::from_secs(5)).unwrap();
+
+        let err = get_capped(&client, &format!("http://{addr}/input"), 100)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<ValidationError>(),
+                Some(ValidationError::BodyTooLarge { max: 100, .. })
+            ),
+            "expected BodyTooLarge, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_checked_url_client_does_not_follow_redirect() {
+        let target_requests = Arc::new(AtomicUsize::new(0));
+        let counted = target_requests.clone();
+        let addr = serve_http_responses(move |request| {
+            if request.path == "/target" {
+                counted.fetch_add(1, Ordering::SeqCst);
+                HttpResponse::new(200, b"internal".to_vec())
+            } else {
+                HttpResponse::new(302, Vec::new()).header("Location", "/target")
+            }
+        })
+        .await;
+        let client = checked_url_client(Duration::from_secs(5)).unwrap();
+
+        let err = get_capped(&client, &format!("http://{addr}/start"), 1024)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("302"), "{err}");
+        assert_eq!(target_requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_checked_url_client_times_out() {
+        let addr = serve_http_responses(|_| {
+            HttpResponse::new(200, b"late".to_vec()).delayed(Duration::from_secs(3))
+        })
+        .await;
+        let client = checked_url_client(Duration::from_millis(200)).unwrap();
+
+        let start = std::time::Instant::now();
+        let result = get_capped(&client, &format!("http://{addr}/input"), 1024).await;
+        assert!(result.is_err(), "a late answer was taken");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     // ===== Existing tests (updated for new behavior) =====
 
