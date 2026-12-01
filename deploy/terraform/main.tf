@@ -405,7 +405,7 @@ resource "aws_s3_bucket_object_lock_configuration" "proofs" {
 
   rule {
     default_retention {
-      mode = "GOVERNANCE"
+      mode  = "GOVERNANCE"
       years = var.proof_retention_years
     }
   }
@@ -589,9 +589,7 @@ resource "aws_ecs_task_definition" "verifier" {
     environment = [
       { name = "PORT", value = "3000" },
       { name = "RUST_LOG", value = "info" },
-      { name = "RATE_LIMIT_RPM", value = tostring(var.rate_limit_rpm) },
-      { name = "PROOF_BUCKET", value = aws_s3_bucket.proofs.id },
-      { name = "AWS_REGION", value = var.aws_region }
+      { name = "RATE_LIMIT_RPM", value = tostring(var.rate_limit_rpm) }
     ]
 
     logConfiguration = {
@@ -649,9 +647,7 @@ resource "aws_ecs_task_definition" "proof_registry" {
     environment = [
       { name = "PORT", value = "3001" },
       { name = "RUST_LOG", value = "info" },
-      { name = "PROOF_DB_PATH", value = "/data/registry.db" },
-      { name = "PROOF_BUCKET", value = aws_s3_bucket.proofs.id },
-      { name = "AWS_REGION", value = var.aws_region }
+      { name = "PROOF_DB_PATH", value = "/data/registry.db" }
     ]
 
     logConfiguration = {
@@ -693,8 +689,6 @@ resource "aws_ecs_task_definition" "proof_generator" {
 
     environment = [
       { name = "RUST_LOG", value = "info" },
-      { name = "PROOF_BUCKET", value = aws_s3_bucket.proofs.id },
-      { name = "AWS_REGION", value = var.aws_region },
       { name = "REGISTRY_URL", value = "http://localhost:3001" }
     ]
 

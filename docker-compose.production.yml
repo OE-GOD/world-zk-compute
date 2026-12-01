@@ -38,7 +38,8 @@ services:
       PORT: "8080"
       ENCLAVE_PRIVATE_KEY: "${ENCLAVE_PRIVATE_KEY:?Set ENCLAVE_PRIVATE_KEY in .env.production}"
       CHAIN_ID: "${CHAIN_ID:-42161}"
-      RUST_LOG: "${RUST_LOG:-info}"
+      # The enclave reads LOG_LEVEL (a level name), not RUST_LOG.
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
       MAX_REQUESTS_PER_MINUTE: "${ENCLAVE_RATE_LIMIT:-60}"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
@@ -134,11 +135,6 @@ services:
       # (and Prometheus) can only reach it on 0.0.0.0.
       METRICS_BIND_ADDR: "0.0.0.0"
       TEE_VERIFIER_ADDRESS: "${TEE_VERIFIER_ADDRESS:?Set TEE_VERIFIER_ADDRESS in .env.production}"
-      EXECUTION_ENGINE_ADDRESS: "${EXECUTION_ENGINE_ADDRESS:-}"
-      PROGRAM_REGISTRY_ADDRESS: "${PROGRAM_REGISTRY_ADDRESS:-}"
-      CHAIN_ID: "${CHAIN_ID:-42161}"
-      OPERATOR_POLL_INTERVAL: "${OPERATOR_POLL_INTERVAL:-12}"
-      OPERATOR_AUTO_DISPUTE: "${OPERATOR_AUTO_DISPUTE:-true}"
       NITRO_VERIFICATION: "${NITRO_VERIFICATION:-false}"
       EXPECTED_PCR0: "${EXPECTED_PCR0:-}"
       ALERT_CONFIG_JSON: "${ALERT_CONFIG_JSON:-}"

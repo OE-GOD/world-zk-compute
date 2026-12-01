@@ -1146,7 +1146,7 @@ curl -s http://localhost:8081/health | jq .
 
 **Location:** Configured by `STATE_FILE` env var (default: `./operator-state.json`).
 
-**Warning:** The container images run in `/app` and no manifest sets `STATE_FILE`, so the state file is `/app/operator-state.json` on the container filesystem, which is lost when the container or pod is recreated. For durable state across restarts, mount a volume and point `STATE_FILE` at it.
+**Warning:** The Helm chart and `deploy/k8s/base` set `STATE_FILE=/app/state/operator-state.json` on an `emptyDir` volume, which survives a container restart but not a pod being replaced. The compose files do not set it, so there the state file is `/app/operator-state.json` on the container filesystem, which is lost when the container is recreated. For durable state, mount a persistent volume and point `STATE_FILE` at it.
 
 **Backup:**
 

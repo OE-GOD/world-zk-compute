@@ -10,7 +10,8 @@ global:
   logLevel: "info"
   # -- TEE enclave service URL
   enclaveUrl: "http://worldzk-enclave:8080"
-  # -- Event polling interval in seconds
+  # -- Indexer event polling interval in seconds (POLL_INTERVAL_SECS; the
+  # operator does not read it and polls every 5 s)
   pollIntervalSecs: "12"
 
 # -- Operator component configuration
