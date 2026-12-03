@@ -414,4 +414,61 @@ mod tests {
             assert_eq!(err.to_string(), "Expected 5 features, got 2");
         }
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn mode() -> impl Strategy<Value = &'static [&'static str]> {
+            prop_oneof![
+                Just(&[][..]),
+                Just(&["--execute-only"][..]),
+                Just(&["--bundle"][..]),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            /// The CLI refuses an input of any wrong length, in every output mode,
+            /// with an error instead of a panic, before proving.
+            #[test]
+            fn prop_cli_refuses_any_wrong_feature_count(len in 0usize..12, args in mode()) {
+                prop_assume!(len != 5);
+                let model = model::sample_model();
+                let err = run_on("prop-feature-count", &model, &vec![0.4; len], args)
+                    .err()
+                    .map(|e| e.to_string());
+                prop_assert_eq!(err, Some(format!("Expected 5 features, got {}", len)));
+            }
+
+            /// The CLI refuses, with validate_model's error, every model that
+            /// validate_model refuses: here the sample model with one split's feature
+            /// or child out of range, a shared child, a wrong max_depth field or too
+            /// many classes.
+            #[test]
+            fn prop_cli_refuses_what_validate_model_refuses(
+                kind in 0usize..5,
+                tree in 0usize..2,
+                k in 0usize..6,
+            ) {
+                let mut model = model::sample_model();
+                let n = model.trees[tree].nodes.len();
+                match kind {
+                    0 => model.trees[tree].nodes[0].feature_index = (5 + k) as i32,
+                    1 => model.trees[tree].nodes[0].right_child = n + k,
+                    2 => model.trees[tree].nodes[0].right_child = model.trees[tree].nodes[0].left_child,
+                    3 => model.max_depth += 1 + k,
+                    _ => model.num_classes = 3 + k,
+                }
+                let expected = model::validate_model(&model).err();
+                prop_assert!(expected.is_some());
+                let features = [0.6, 0.2, 0.8, 0.5, 0.3];
+                let err = run_on("prop-bad-model", &model, &features, &["--execute-only"])
+                    .err()
+                    .map(|e| e.to_string());
+                prop_assert_eq!(err, expected);
+            }
+        }
+    }
 }
