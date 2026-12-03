@@ -813,6 +813,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
  "hex",
+ "proptest",
  "ruint",
  "serde",
  "serde_json",
