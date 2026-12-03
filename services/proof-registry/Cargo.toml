@@ -37,3 +37,4 @@ aws-config = { version = "1", features = ["behavior-version-latest"], optional =
 [dev-dependencies]
 tower = "0.5"
 tempfile = "3"
+proptest = "1.10"

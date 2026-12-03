@@ -1087,4 +1087,192 @@ mod tests {
         let sig3 = compute_signature(b"other-secret", b"hello").unwrap();
         assert_ne!(sig, sig3);
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// IPv4 ranges a webhook must not reach: this network, private,
+        /// shared (CGNAT), loopback, link-local, IETF protocol assignments,
+        /// documentation, benchmarking, multicast, reserved and broadcast.
+        const BLOCKED_V4: &[(u32, u8)] = &[
+            (0x0000_0000, 8),  // 0.0.0.0/8
+            (0x0a00_0000, 8),  // 10.0.0.0/8
+            (0x6440_0000, 10), // 100.64.0.0/10
+            (0x7f00_0000, 8),  // 127.0.0.0/8
+            (0xa9fe_0000, 16), // 169.254.0.0/16
+            (0xac10_0000, 12), // 172.16.0.0/12
+            (0xc000_0000, 24), // 192.0.0.0/24
+            (0xc000_0200, 24), // 192.0.2.0/24
+            (0xc0a8_0000, 16), // 192.168.0.0/16
+            (0xc612_0000, 15), // 198.18.0.0/15
+            (0xc633_6400, 24), // 198.51.100.0/24
+            (0xcb00_7100, 24), // 203.0.113.0/24
+            (0xe000_0000, 4),  // 224.0.0.0/4
+            (0xf000_0000, 4),  // 240.0.0.0/4
+        ];
+
+        /// IPv6 ranges blocked outright: multicast, link-local, site-local,
+        /// unique local.
+        const BLOCKED_V6: &[(u128, u8)] = &[
+            (0xff00 << 112, 8),
+            (0xfe80 << 112, 10),
+            (0xfec0 << 112, 10),
+            (0xfc00 << 112, 7),
+        ];
+
+        fn in_v4(ip: u32, (net, len): (u32, u8)) -> bool {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            ip & mask == net
+        }
+
+        fn in_v6(ip: u128, (net, len): (u128, u8)) -> bool {
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            ip & mask == net
+        }
+
+        fn v4_blocked(ip: u32) -> bool {
+            BLOCKED_V4.iter().any(|&r| in_v4(ip, r))
+        }
+
+        /// Reference: an IPv6 address that carries an IPv4 address (mapped,
+        /// compatible, NAT64, 6to4) is blocked when that address is.
+        fn blocked(ip: IpAddr) -> bool {
+            let v6 = match ip {
+                IpAddr::V4(v4) => return v4_blocked(u32::from(v4)),
+                IpAddr::V6(v6) => u128::from(v6),
+            };
+            let low32 = v6 as u32;
+            if in_v6(v6, (0xffff << 32, 96)) || in_v6(v6, (0, 96)) {
+                return v4_blocked(low32);
+            }
+            if in_v6(v6, (0x0064_ff9b << 96, 96)) {
+                return v4_blocked(low32);
+            }
+            if in_v6(v6, (0x2002 << 112, 16)) && v4_blocked((v6 >> 80) as u32) {
+                return true;
+            }
+            BLOCKED_V6.iter().any(|&r| in_v6(v6, r))
+        }
+
+        fn v4_strategy() -> impl Strategy<Value = u32> {
+            prop_oneof![
+                any::<u32>(),
+                (prop::sample::select(BLOCKED_V4.to_vec()), any::<u32>())
+                    .prop_map(|((net, len), host)| net | (host & (u32::MAX >> len))),
+                // Just outside a blocked range.
+                (prop::sample::select(BLOCKED_V4.to_vec()), any::<bool>()).prop_map(
+                    |((net, len), above)| if above {
+                        net.wrapping_add(1u32.checked_shl(32 - u32::from(len)).unwrap_or(0))
+                    } else {
+                        net.wrapping_sub(1)
+                    }
+                ),
+            ]
+        }
+
+        fn ip_strategy() -> impl Strategy<Value = IpAddr> {
+            prop_oneof![
+                v4_strategy().prop_map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+                any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+                (prop::sample::select(BLOCKED_V6.to_vec()), any::<u128>()).prop_map(
+                    |((net, len), host)| IpAddr::V6(Ipv6Addr::from(
+                        net | (host & (u128::MAX >> len))
+                    ))
+                ),
+                (0u8..4, v4_strategy(), any::<u16>()).prop_map(|(form, v4, extra)| {
+                    let v4 = u128::from(v4);
+                    let v6 = match form {
+                        0 => (0xffff << 32) | v4,
+                        1 => v4,
+                        2 => (0x0064_ff9b << 96) | v4,
+                        _ => (0x2002 << 112) | (v4 << 80) | u128::from(extra),
+                    };
+                    IpAddr::V6(Ipv6Addr::from(v6))
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// Registration refuses a webhook URL exactly when its host is a
+            /// blocked address (loopback, private, link-local, ..., also
+            /// inside an IPv6 form), and stores nothing then.
+            #[test]
+            fn prop_register_refuses_exactly_the_blocked_addresses(ip in ip_strategy()) {
+                let url = match ip {
+                    IpAddr::V4(v4) => format!("http://{v4}:8080/hook"),
+                    IpAddr::V6(v6) => format!("http://[{v6}]:8080/hook"),
+                };
+                let store = Arc::new(WebhookStore::new());
+                let status = runtime().block_on(async {
+                    let body = serde_json::json!({ "url": url, "events": ["proof.created"] });
+                    webhook_app(store.clone())
+                        .oneshot(
+                            HttpRequest::builder()
+                                .method("POST")
+                                .uri("/v1/webhooks")
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .status()
+                });
+                let stored = runtime().block_on(store.list()).len();
+                if blocked(ip) {
+                    prop_assert_eq!(status, StatusCode::BAD_REQUEST, "{}", url);
+                    prop_assert_eq!(stored, 0);
+                } else {
+                    prop_assert_eq!(status, StatusCode::CREATED, "{}", url);
+                    prop_assert_eq!(stored, 1);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// The log lines of a delivery name the receiver by its origin:
+            /// no part of the path or query (where tokens live) appears.
+            #[test]
+            fn prop_delivery_logs_show_only_the_origin(
+                path_part in "[A-Za-z0-9]{12,24}",
+                token in "[A-Za-z0-9]{16,32}",
+            ) {
+                let logs = runtime().block_on(async {
+                    let server = MockServer::start().await;
+                    Mock::given(method("POST"))
+                        .respond_with(ResponseTemplate::new(200))
+                        .mount(&server)
+                        .await;
+                    let hook = hook_for(format!("{}/p{path_part}?token={token}", server.uri()));
+                    let client = reqwest::Client::new();
+                    let logs =
+                        capture_logs(deliver_with_retry(&client, &hook, &test_payload(), true)).await;
+                    assert!(logs.contains(&server.uri()), "{logs}");
+                    logs
+                });
+                prop_assert!(logs.contains("webhook delivered"), "{}", logs);
+                prop_assert!(!logs.contains(&token), "{}", logs);
+                prop_assert!(!logs.contains(&path_part), "{}", logs);
+            }
+        }
+    }
 }

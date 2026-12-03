@@ -928,6 +928,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -3215,6 +3216,7 @@ name = "health-aggregator"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -4567,6 +4569,7 @@ dependencies = [
  "chrono",
  "hex",
  "k256",
+ "proptest",
  "rand_core 0.6.4",
  "reqwest",
  "rusqlite",
@@ -6096,6 +6099,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "ipnet",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6151,6 +6155,7 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "anyhow",
+ "proptest",
  "tee-events",
 ]
 
@@ -7483,6 +7488,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "colored",
+ "proptest",
  "reqwest",
  "serde_json",
  "tokio",
@@ -7688,6 +7694,7 @@ dependencies = [
  "axum-server",
  "getrandom 0.2.17",
  "hex",
+ "proptest",
  "rcgen",
  "rustls 0.23.37",
  "rustls-pemfile 2.2.0",

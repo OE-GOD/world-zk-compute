@@ -1713,4 +1713,254 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
+
+    // -- Property tests --
+
+    /// The route table of the module documentation (`//! # Routes`), with
+    /// the service names it uses.
+    const DOCUMENTED_ROUTES: [(&str, &str); 8] = [
+        ("/v1/prove", "proof-generator"),
+        ("/v1/models", "proof-generator"),
+        ("/v1/jobs", "proof-generator"),
+        ("/v1/proofs", "proof-registry"),
+        ("/v1/stats", "proof-registry"),
+        ("/v1/transparency", "proof-registry"),
+        ("/v1/verify", "verifier-api"),
+        ("/v1/circuits", "verifier-api"),
+    ];
+
+    /// The backend key `route_to_backend` returns for a documented service.
+    fn backend_of(service: &str) -> &'static str {
+        match service {
+            "proof-generator" => "generator",
+            "proof-registry" => "registry",
+            "verifier-api" => "verifier",
+            other => panic!("no backend for {other}"),
+        }
+    }
+
+    #[test]
+    fn test_route_to_backend_known_paths() {
+        for (path, expected) in [
+            ("/v1/prove", Some("generator")),
+            ("/v1/prove/batch", Some("generator")),
+            ("/prove/async", Some("generator")),
+            ("/v1/models/abc", Some("generator")),
+            ("/v1/jobs", Some("generator")),
+            ("/jobs/42", Some("generator")),
+            ("/v1/proofs/0xabc", Some("registry")),
+            ("/proofs", Some("registry")),
+            ("/v1/stats", Some("registry")),
+            ("/v1/transparency/root", Some("registry")),
+            ("/transparency", Some("registry")),
+            ("/v1/verify", Some("verifier")),
+            ("/v1/circuits/xgboost", Some("verifier")),
+            ("/circuits", Some("verifier")),
+            ("/", None),
+            ("/v1", None),
+            ("/v1/", None),
+            ("/health", None),
+            ("/health/verifier", None),
+            ("/v2/prove", None),
+            ("/prover", None),
+            ("/proof", None),
+            ("/Proofs", None),
+            ("/v1/unknown/prove", None),
+            ("/status", None),
+            ("/metrics", None),
+            ("/docs", None),
+            ("/admin/usage", None),
+            ("/v1/webhooks", None),
+            ("/v1/usage", None),
+            ("/v1/proof", None),
+            ("/v1/job", None),
+        ] {
+            assert_eq!(route_to_backend(path), expected, "{path}");
+        }
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use sha2::{Digest, Sha256};
+
+        const KEY: &str = "secret-key-1";
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Paths that are not health or docs endpoints.
+        fn protected_path() -> impl Strategy<Value = String> {
+            let prefix = prop::sample::select(vec![
+                "/admin/",
+                "/admin/usage",
+                "/v1/prove",
+                "/v1/proofs/",
+                "/v1/verify",
+                "/v1/webhooks",
+                "/v1/jobs/",
+                "/transparency/",
+                "/",
+            ]);
+            (prefix, "[a-z0-9_-]{0,12}")
+                .prop_map(|(p, rest)| format!("{p}{rest}"))
+                .prop_filter("health and docs are public", |p| {
+                    p != "/health" && p != "/docs"
+                })
+        }
+
+        /// Authorization values that do not carry the configured key.
+        fn bad_authorization() -> impl Strategy<Value = Option<String>> {
+            prop_oneof![
+                Just(None),
+                "[ -~]{0,40}".prop_map(Some),
+                "[A-Za-z0-9-]{1,20}".prop_map(|k| Some(format!("Bearer {k}x"))),
+                Just(Some(KEY.to_string())),
+                Just(Some(format!("bearer {KEY}"))),
+            ]
+            .prop_filter("must not be the valid header", |v| {
+                v.as_deref() != Some(&format!("Bearer {KEY}"))
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            /// With API keys configured, a request to any path other than the
+            /// health and docs endpoints that does not carry a valid key is
+            /// refused, and leaves no usage record.
+            #[test]
+            fn prop_requests_without_a_valid_key_are_refused_and_not_metered(
+                path in protected_path(),
+                method in prop::sample::select(vec![http::Method::GET, http::Method::POST, http::Method::DELETE]),
+                auth in bad_authorization(),
+            ) {
+                let state = test_state(
+                    "http://127.0.0.1:19990",
+                    "http://127.0.0.1:19991",
+                    "http://127.0.0.1:19992",
+                    vec![KEY.to_string()],
+                );
+                let (status, records) = runtime().block_on(async {
+                    let mut req = HttpRequest::builder().method(method).uri(&path);
+                    if let Some(value) = &auth {
+                        req = req.header("Authorization", value);
+                    }
+                    let resp = build_app(state.clone())
+                        .oneshot(req.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                    (resp.status(), state.metering.query(None, None, None).await)
+                });
+                prop_assert_eq!(status, StatusCode::UNAUTHORIZED, "{} {:?}", path, auth);
+                prop_assert!(records.is_empty(), "{} {:?}: {:?}", path, auth, records);
+            }
+
+            /// `/admin/usage` names each tenant by the fingerprint of its key
+            /// and never shows a key; every request of a key is counted under
+            /// that one fingerprint.
+            #[test]
+            fn prop_usage_names_tenants_by_fingerprint_only(
+                keys in prop::collection::btree_set("[A-Za-z0-9_-]{8,32}", 1..4),
+                counts in prop::collection::vec(1u64..4, 3),
+            ) {
+                let keys: Vec<String> = keys.into_iter().collect();
+                let state = test_state(
+                    "http://127.0.0.1:19990",
+                    "http://127.0.0.1:19991",
+                    "http://127.0.0.1:19992",
+                    keys.clone(),
+                );
+                let call = |key: &str| {
+                    let req = HttpRequest::builder()
+                        .uri("/admin/usage")
+                        .header("Authorization", format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    build_app(state.clone()).oneshot(req)
+                };
+                let body = runtime().block_on(async {
+                    for (key, n) in keys.iter().zip(&counts) {
+                        for _ in 0..*n {
+                            assert_eq!(call(key).await.unwrap().status(), StatusCode::OK);
+                        }
+                    }
+                    let resp = call(&keys[0]).await.unwrap();
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    String::from_utf8(body.to_vec()).unwrap()
+                });
+
+                for key in &keys {
+                    prop_assert!(!body.contains(key.as_str()), "key {} in {}", key, body);
+                }
+                let usage: metering::UsageResponse = serde_json::from_str(&body).unwrap();
+                let mut seen: HashMap<String, u64> = HashMap::new();
+                for r in &usage.records {
+                    *seen.entry(r.tenant_id.clone()).or_default() += r.total_requests;
+                }
+                let expected: HashMap<String, u64> = keys
+                    .iter()
+                    .zip(&counts)
+                    .map(|(k, n)| (hex::encode(&Sha256::digest(k.as_bytes())[..8]), *n))
+                    .collect();
+                prop_assert_eq!(seen, expected);
+            }
+
+            /// Every prefix in the route table of the module documentation
+            /// goes to the backend that table names, with or without `/v1`
+            /// and whatever follows the prefix.
+            #[test]
+            fn prop_documented_routes_go_to_their_backend(
+                route in prop::sample::select(DOCUMENTED_ROUTES.to_vec()),
+                rest in prop::collection::vec("[A-Za-z0-9._-]{1,10}", 0..4),
+                v1 in any::<bool>(),
+            ) {
+                let (prefix, service) = route;
+                let mut path = if v1 { prefix.to_string() } else { prefix["/v1".len()..].to_string() };
+                for part in &rest {
+                    path.push('/');
+                    path.push_str(part);
+                }
+                prop_assert_eq!(route_to_backend(&path), Some(backend_of(service)), "{}", path);
+            }
+
+            /// A path whose first segment (after an optional `/v1`) is not a
+            /// documented prefix has no backend: random segments, and near
+            /// misses of documented ones (a letter added, dropped or upper
+            /// cased).
+            #[test]
+            fn prop_undocumented_first_segments_have_no_backend(
+                segment in prop_oneof![
+                    "[a-z]{1,12}",
+                    (prop::sample::select(DOCUMENTED_ROUTES.to_vec()), "[a-z]", 0usize..3).prop_map(
+                        |((prefix, _), letter, how)| {
+                            let seg = &prefix["/v1/".len()..];
+                            match how {
+                                0 => format!("{seg}{letter}"),
+                                1 => seg[..seg.len() - 1].to_string(),
+                                _ => seg.to_uppercase(),
+                            }
+                        }
+                    ),
+                ],
+                rest in prop::collection::vec("[A-Za-z0-9._-]{1,10}", 0..3),
+                v1 in any::<bool>(),
+            ) {
+                let documented: Vec<&str> =
+                    DOCUMENTED_ROUTES.iter().map(|(p, _)| &p["/v1/".len()..]).collect();
+                // "/v1" is the version prefix, not a first segment.
+                prop_assume!(!documented.contains(&segment.as_str()) && segment != "v1");
+                let mut path = if v1 { format!("/v1/{segment}") } else { format!("/{segment}") };
+                for part in &rest {
+                    path.push('/');
+                    path.push_str(part);
+                }
+                prop_assert_eq!(route_to_backend(&path), None, "{}", path);
+            }
+        }
+    }
 }
