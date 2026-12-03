@@ -167,4 +167,64 @@ mod tests {
             assert_eq!(url_origin(url), "<URL not shown>", "{url}");
         }
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A URL with a secret in its credentials, path or query, the origin
+        /// it should be cut to, and the secret
+        fn url_with_secret() -> impl Strategy<Value = (String, String, String)> {
+            (
+                prop::sample::select(vec!["http", "https", "ws", "wss"]),
+                "[a-z]{1,10}(\\.[a-z]{2,6}){0,2}",
+                prop::option::of(1u16..),
+                "K[A-Z0-9]{12}",
+                0u8..4,
+                "(/[a-z0-9]{1,6}){0,2}",
+            )
+                .prop_map(|(scheme, host, port, secret, place, path)| {
+                    let authority = match port {
+                        Some(port) => format!("{host}:{port}"),
+                        None => host.clone(),
+                    };
+                    let url = match place {
+                        0 => format!("{scheme}://user:{secret}@{authority}{path}"),
+                        1 => format!("{scheme}://{authority}{path}/{secret}"),
+                        2 => format!("{scheme}://{authority}{path}?key={secret}"),
+                        _ => format!("{scheme}://{authority}/v2/{secret}{path}"),
+                    };
+                    let origin = match port {
+                        Some(port)
+                            if !matches!(
+                                (scheme, port),
+                                ("http" | "ws", 80) | ("https" | "wss", 443)
+                            ) =>
+                        {
+                            format!("{scheme}://{host}:{port}")
+                        }
+                        _ => format!("{scheme}://{host}"),
+                    };
+                    (url, origin, secret)
+                })
+        }
+
+        proptest! {
+            /// However a URL that carries a secret is embedded in a text (an
+            /// error message, a log line), the redacted text keeps the URL's
+            /// origin and the text around it, and the secret is gone.
+            #[test]
+            fn prop_redact_urls_keeps_origin_and_drops_secret(
+                (url, origin, secret) in url_with_secret(),
+                before in "[a-z :(]{0,20}",
+                closing in prop::sample::select(vec!["", ")", ".", ",", ":", ";", "'"]),
+                after in "( [a-z]{1,8}){0,3}",
+            ) {
+                let text = format!("{before}{url}{closing}{after}");
+                let redacted = redact_urls(&text);
+                prop_assert!(!redacted.contains(&secret), "{} -> {}", text, redacted);
+                prop_assert_eq!(redacted, format!("{before}{origin}{closing}{after}"));
+            }
+        }
+    }
 }

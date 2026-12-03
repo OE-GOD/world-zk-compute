@@ -1126,4 +1126,121 @@ mod tests {
         let v = Validator::new();
         assert!(v.validate_url("ipfs://QmTestHash123").is_ok());
     }
+
+    // ===== Properties =====
+
+    use proptest::prelude::*;
+
+    /// A private or reserved IPv4 address: a random address inside one of
+    /// the blocked ranges.
+    fn private_ipv4() -> impl Strategy<Value = Ipv4Addr> {
+        let ranges: Vec<(u32, u32)> = vec![
+            (0x0000_0000, 8),  // 0.0.0.0/8
+            (0x7f00_0000, 8),  // 127.0.0.0/8
+            (0x0a00_0000, 8),  // 10.0.0.0/8
+            (0xac10_0000, 12), // 172.16.0.0/12
+            (0xc0a8_0000, 16), // 192.168.0.0/16
+            (0xa9fe_0000, 16), // 169.254.0.0/16
+            (0x6440_0000, 10), // 100.64.0.0/10
+            (0xe000_0000, 4),  // 224.0.0.0/4
+            (0xf000_0000, 4),  // 240.0.0.0/4
+        ];
+        (prop::sample::select(ranges), any::<u32>()).prop_map(|((base, len), r)| {
+            let host_mask = u32::MAX >> len;
+            Ipv4Addr::from(base | (r & host_mask))
+        })
+    }
+
+    /// The ways a URL can spell an IPv4 address that the URL parser (and so
+    /// the HTTP client) reads as that address.
+    fn spell_ipv4(ip: Ipv4Addr, form: u8) -> String {
+        let n = u32::from(ip);
+        let [a, b, c, d] = ip.octets();
+        match form % 9 {
+            0 => format!("{a}.{b}.{c}.{d}"),
+            1 => format!("{n}"),
+            2 => format!("0x{n:x}"),
+            3 => format!("0{a:o}.0{b:o}.0{c:o}.0{d:o}"),
+            4 => format!("0x{a:x}.0x{b:x}.0x{c:x}.0x{d:x}"),
+            5 => format!("{a}.{}", n & 0x00ff_ffff),
+            6 => format!("{a}.{b}.{}", n & 0xffff),
+            7 => format!("{a}.{b}.{c}.{d}."),
+            _ => format!("[::ffff:{a}.{b}.{c}.{d}]"),
+        }
+    }
+
+    proptest! {
+        /// A URL whose host is a private or reserved IPv4 address is refused,
+        /// whichever spelling the URL uses for the address, with or without
+        /// a port, credentials, path or query.
+        #[test]
+        fn prop_private_ipv4_is_refused_in_every_spelling(
+            ip in private_ipv4(),
+            form in any::<u8>(),
+            port in prop::option::of(1u16..),
+            userinfo in prop::option::of("[a-z]{1,8}(:[a-z0-9]{1,8})?"),
+            path in "(/[a-zA-Z0-9._-]{0,12}){0,3}",
+            query in prop::option::of("[a-z]{1,6}=[a-z0-9]{0,6}"),
+        ) {
+            let host = spell_ipv4(ip, form);
+            let mut url = String::from("https://");
+            if let Some(userinfo) = &userinfo {
+                url.push_str(userinfo);
+                url.push('@');
+            }
+            url.push_str(&host);
+            if let Some(port) = port {
+                url.push_str(&format!(":{port}"));
+            }
+            url.push_str(&path);
+            if let Some(query) = &query {
+                url.push('?');
+                url.push_str(query);
+            }
+            let result = Validator::new().validate_url(&url);
+            prop_assert!(
+                matches!(result, Err(ValidationError::SsrfBlocked(_))),
+                "{} ({}) was not refused: {:?}", url, ip, result
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// The client for checked URLs never follows a redirect, whatever the
+        /// 3xx status and wherever the Location points: the target is never
+        /// requested and the fetch is an error.
+        #[test]
+        fn prop_checked_url_client_never_follows_a_redirect(
+            status in prop::sample::select(vec![301u16, 302, 303, 307, 308]),
+            target in "/[a-z]{1,10}",
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (target_requests, result) = runtime.block_on(async {
+                let target_requests = Arc::new(AtomicUsize::new(0));
+                let counted = target_requests.clone();
+                let target_path = format!("/target{target}");
+                let location_path = target_path.clone();
+                let addr = serve_http_responses(move |request| {
+                    if request.path == target_path {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        HttpResponse::new(200, b"internal".to_vec())
+                    } else {
+                        HttpResponse::new(status, Vec::new())
+                            .header("Location", &location_path)
+                    }
+                })
+                .await;
+                let client = checked_url_client(Duration::from_secs(5)).unwrap();
+                let result = get_capped(&client, &format!("http://{addr}/start"), 1024).await;
+                (target_requests.load(Ordering::SeqCst), result)
+            });
+            prop_assert_eq!(target_requests, 0);
+            prop_assert!(result.is_err());
+        }
+    }
 }

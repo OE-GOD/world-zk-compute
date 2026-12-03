@@ -685,4 +685,86 @@ mod tests {
         assert_eq!(stats.cached_entries, 1);
         assert_eq!(stats.cached_bytes, 5);
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Spellings of 127.0.0.1 that the URL parser, and so the HTTP
+        /// client, reads as 127.0.0.1
+        const LOOPBACK_SPELLINGS: &[&str] = &[
+            "127.0.0.1",
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "0177.0.0.01",
+            "127.0.0.1.",
+            "localhost",
+            "LocalHost.",
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// An input URL whose host is the local machine, however it is
+            /// spelled, is refused with a URL check error before any
+            /// connection is made: a listener on 127.0.0.1 never accepts a
+            /// connection. Connections are counted, not HTTP requests, so
+            /// that an https URL (whose TLS handshake a plain listener could
+            /// never answer) is checked as strictly as an http one.
+            #[test]
+            fn prop_input_url_to_local_host_is_never_requested(
+                host in prop::sample::select(LOOPBACK_SPELLINGS),
+                https in any::<bool>(),
+                path in "(/[a-zA-Z0-9_-]{1,8}){1,3}",
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (connections, result, url) = runtime.block_on(async {
+                    // Counts every TCP connection, then closes it, so a client
+                    // that got through fails at once (http or https).
+                    let connections = Arc::new(AtomicUsize::new(0));
+                    let counted = connections.clone();
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = listener.accept().await {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                        }
+                    });
+                    let ipfs = ipfs_client_with_gateway(format!("http://{addr}/ipfs/"));
+                    let scheme = if https { "https" } else { "http" };
+                    let url = format!("{scheme}://{host}:{}{path}", addr.port());
+                    let http_client = crate::validation::checked_url_client(
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                    let result = fetch_input_for_prefetch(
+                        &ipfs,
+                        &http_client,
+                        &url,
+                        &PrefetchConfig::default(),
+                    )
+                    .await;
+                    (connections.load(Ordering::SeqCst), result, url)
+                });
+                prop_assert_eq!(connections, 0, "{} reached the local listener", url);
+                let err = result.expect_err("a local URL must not be fetched");
+                prop_assert!(
+                    matches!(
+                        err.downcast_ref::<ValidationError>(),
+                        Some(ValidationError::InvalidUrl(_))
+                            | Some(ValidationError::SsrfBlocked(_))
+                    ),
+                    "{}: expected a URL check error, got {}", url, err
+                );
+            }
+        }
+    }
 }
