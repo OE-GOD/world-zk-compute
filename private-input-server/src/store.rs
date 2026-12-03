@@ -536,4 +536,175 @@ mod tests {
         assert!(store.get(3).is_none());
         assert!(store.is_empty());
     }
+
+    mod memory_limit_properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::HashMap;
+
+        #[derive(Debug, Clone)]
+        enum Op {
+            Put(u64, usize),
+            Remove(u64),
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                3 => (0u64..6, 0usize..400).prop_map(|(id, size)| Op::Put(id, size)),
+                1 => (0u64..6).prop_map(Op::Remove),
+            ]
+        }
+
+        proptest! {
+            /// An in-memory store never holds more than its limit, counting
+            /// each input's size plus the fixed overhead: a put that would go
+            /// over it is refused as StorageFull and changes nothing, any
+            /// other put is kept, and a replaced or removed input frees its
+            /// bytes. `get` always serves the last input kept for an id.
+            #[test]
+            fn prop_memory_store_stays_within_its_limit(
+                limit in 0usize..2000,
+                ops in prop::collection::vec(op(), 1..40),
+            ) {
+                let store = InputStore::new().with_memory_limit(limit);
+                let mut model: HashMap<u64, Vec<u8>> = HashMap::new();
+                let charged = |m: &HashMap<u64, Vec<u8>>| -> usize {
+                    m.values().map(|d| d.len() + ENTRY_OVERHEAD).sum()
+                };
+
+                for (step, op) in ops.iter().enumerate() {
+                    match op {
+                        Op::Put(id, size) => {
+                            let data = vec![step as u8; *size];
+                            let mut after = model.clone();
+                            after.insert(*id, data.clone());
+                            let fits = charged(&after) <= limit;
+                            match store.put(*id, data) {
+                                Ok(_) => {
+                                    prop_assert!(fits, "put {:?} went over {}", op, limit);
+                                    model = after;
+                                }
+                                Err(e) => {
+                                    prop_assert!(!fits, "put {:?} refused: {}", op, e);
+                                    prop_assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+                                }
+                            }
+                        }
+                        Op::Remove(id) => {
+                            prop_assert_eq!(store.remove(*id), model.remove(id).is_some());
+                        }
+                    }
+                    prop_assert!(charged(&model) <= limit);
+                    prop_assert_eq!(store.len(), model.len());
+                    for id in 0..6 {
+                        prop_assert_eq!(
+                            store.get(id).map(|s| s.data),
+                            model.get(&id).cloned(),
+                            "id {} after {:?}", id, op
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    mod ordering_properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::{Arc, Barrier};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// Uploads to one request id that race each other leave one of
+            /// them whole: the input `get` serves, the bytes in `7.bin` and the
+            /// input a store reopened on the same directory serves are all
+            /// exactly one writer's payload (writer `w` sends `size + w` bytes
+            /// of value `w`), the same writer's for all three, and the digest
+            /// served is the one that writer's put returned.
+            #[test]
+            fn prop_racing_puts_to_one_id_serve_one_writers_payload(
+                writers in 2usize..6,
+                size in 1usize..4096,
+            ) {
+                let payload = |w: usize| vec![w as u8; size + w];
+                // Which writer's payload `data` is, if any: the length picks
+                // the writer and every byte must be its value.
+                let writer_of = |data: &[u8]| -> Option<usize> {
+                    let w = data.len().checked_sub(size)?;
+                    (w < writers && data.iter().all(|&b| b as usize == w)).then_some(w)
+                };
+
+                let dir = tempfile::tempdir().unwrap();
+                let store =
+                    Arc::new(InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap());
+                let barrier = Arc::new(Barrier::new(writers));
+                let threads: Vec<_> = (0..writers)
+                    .map(|w| {
+                        let store = store.clone();
+                        let barrier = barrier.clone();
+                        let data = payload(w);
+                        std::thread::spawn(move || {
+                            barrier.wait();
+                            store.put(7, data).unwrap()
+                        })
+                    })
+                    .collect();
+                let returned: Vec<[u8; 32]> =
+                    threads.into_iter().map(|t| t.join().unwrap()).collect();
+
+                let served = store.get(7).expect("an input was stored");
+                let on_disk = std::fs::read(dir.path().join("7.bin")).expect("7.bin exists");
+                let restarted = InputStore::with_storage_dir(dir.path().to_path_buf())
+                    .unwrap()
+                    .get(7)
+                    .expect("the input is on disk");
+
+                let w = writer_of(&served.data);
+                prop_assert!(w.is_some(), "served {} bytes that are no writer's payload", served.data.len());
+                let w = w.unwrap();
+                prop_assert_eq!(writer_of(&on_disk), Some(w), "7.bin is not writer {}'s payload", w);
+                prop_assert_eq!(writer_of(&restarted.data), Some(w), "a reopened store does not serve writer {}'s payload", w);
+                prop_assert_eq!(served.digest, returned[w]);
+                prop_assert_eq!(restarted.digest, returned[w]);
+            }
+
+            /// After any sequence of uploads to a storage directory, the
+            /// directory holds exactly one file per request id, named
+            /// `<id>.bin`, readable and writable by its owner only, with the
+            /// last input uploaded for that id; no temporary file is left.
+            #[test]
+            fn prop_stored_inputs_are_owner_only_files_with_the_last_upload(
+                puts in prop::collection::vec((0u64..5, prop::collection::vec(any::<u8>(), 0..64)), 1..12),
+            ) {
+                let dir = tempfile::tempdir().unwrap();
+                let store = InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap();
+                let mut last = std::collections::HashMap::new();
+                for (id, data) in &puts {
+                    store.put(*id, data.clone()).unwrap();
+                    last.insert(*id, data.clone());
+                }
+
+                let mut names: Vec<String> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                let mut want: Vec<String> = last.keys().map(|id| format!("{id}.bin")).collect();
+                want.sort();
+                prop_assert_eq!(names, want);
+
+                for (id, data) in &last {
+                    let path = dir.path().join(format!("{id}.bin"));
+                    prop_assert_eq!(&std::fs::read(&path).unwrap(), data);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                        prop_assert_eq!(mode, 0o600, "{}.bin has mode {:o}", id, mode);
+                    }
+                }
+            }
+        }
+    }
 }

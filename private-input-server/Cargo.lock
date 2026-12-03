@@ -3045,6 +3045,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "hex",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
