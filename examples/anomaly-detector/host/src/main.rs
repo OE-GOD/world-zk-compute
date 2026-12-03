@@ -210,4 +210,52 @@ mod tests {
         let decoded: DetectionInput = risc0_zkvm::serde::from_slice(&words).unwrap();
         assert_eq!(decoded, input);
     }
+
+    fn data_point() -> impl proptest::strategy::Strategy<Value = DataPoint> {
+        use proptest::prelude::*;
+        (
+            any::<[u8; 32]>(),
+            prop::collection::vec(
+                any::<f64>().prop_filter("NaN != NaN", |v| !v.is_nan()),
+                0..6,
+            ),
+            any::<u64>(),
+        )
+            .prop_map(|(id, features, timestamp)| DataPoint {
+                id,
+                features,
+                timestamp,
+            })
+    }
+
+    proptest::proptest! {
+        /// Any input, encoded for upload, is a whole number of little-endian words
+        /// that risc0 serde (the guest's env::read) decodes back to the same input.
+        #[test]
+        fn prop_any_input_decodes_as_the_guest_reads_it(
+            data_points in proptest::collection::vec(data_point(), 0..6),
+            threshold in proptest::num::f64::NORMAL | proptest::num::f64::ZERO,
+            window_size in 0usize..1_000_000,
+            min_cluster_size: u32,
+            distance_threshold in proptest::num::f64::NORMAL,
+        ) {
+            let input = DetectionInput {
+                data_points,
+                threshold,
+                params: DetectionParams {
+                    window_size,
+                    min_cluster_size: min_cluster_size as usize,
+                    distance_threshold,
+                },
+            };
+            let bytes = encode_input(&input).unwrap();
+            proptest::prop_assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let decoded: Result<DetectionInput, _> = risc0_zkvm::serde::from_slice(&words);
+            proptest::prop_assert_eq!(decoded.ok(), Some(input));
+        }
+    }
 }

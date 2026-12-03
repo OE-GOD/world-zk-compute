@@ -11,3 +11,6 @@ sha2 = "0.10"
 hex = "0.4"
 anyhow = "1.0"
 base64 = "0.22"
+
+[dev-dependencies]
+proptest = "1.10"
