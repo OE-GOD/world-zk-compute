@@ -33,6 +33,7 @@ secrecy = { version = "0.10", features = ["serde"] }  # Zeroize-on-drop wrappers
 flate2 = "1"                # Gzip compression for cold-storage proof archival
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 serial_test = "3"
 alloy = { version = "1.0", features = ["full", "provider-anvil-node"] }

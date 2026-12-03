@@ -4010,4 +4010,96 @@ mod tests {
             outcome.logged
         );
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// An ALERT_CONFIG_JSON that does not parse gives the default
+            /// configuration and a warning that holds no part of the value,
+            /// whatever characters it has (multi-byte ones included) and
+            /// wherever it breaks. It never panics.
+            #[test]
+            fn prop_bad_alert_config_is_logged_without_its_value(
+                before in "\\PC{0,150}",
+                secret in "Z[A-Z0-9]{11}",
+                after in "\\PC{0,60}",
+            ) {
+                let value = format!(
+                    r#"{{"channels":[{{"type":"slack_webhook","url":"https://hooks.example.com/{secret}"}}] {before}{after}"#
+                );
+                prop_assume!(serde_json::from_str::<AlertConfig>(&value).is_err());
+                let logs = LogBuffer::default();
+                let config = {
+                    let _guard =
+                        tracing::subscriber::set_default(logs.subscriber(tracing::Level::WARN));
+                    alert_config_from_env_value(Some(&value))
+                };
+                prop_assert!(config.channels.is_empty());
+                let logged = logs.contents();
+                prop_assert!(logged.contains("Failed to parse ALERT_CONFIG_JSON"), "{}", logged);
+                prop_assert!(!logged.contains(&secret), "{}", logged);
+                prop_assert!(!logged.contains("hooks.example.com"), "{}", logged);
+            }
+        }
+
+        /// A result in a random state: (submitted, finalized, challenged,
+        /// window over)
+        fn result_state() -> impl Strategy<Value = (bool, bool, bool, bool)> {
+            (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            /// Of the results an auto-finalize pass scans, only those that can
+            /// be finalized (submitted, not finalized, not challenged, window
+            /// over) are sent to `finalize`. Every send is refused here, so the
+            /// chain breaker opens after three; until then the number of sends
+            /// is the number of finalizable results, and results that cannot be
+            /// finalized never count as chain failures.
+            #[test]
+            fn prop_auto_finalize_sends_only_finalizable_results(
+                states in prop::collection::vec(result_state(), 1..8),
+            ) {
+                let far_future = u64::MAX / 2;
+                let results: Vec<(B256, MLResult)> = states
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (submitted, finalized, challenged, over))| {
+                        let deadline = if *over { 1 } else { far_future };
+                        let mut result = ml_result(deadline, *finalized, *challenged);
+                        if !submitted {
+                            result.submittedAt = U256::ZERO;
+                        }
+                        (B256::repeat_byte(i as u8 + 1), result)
+                    })
+                    .collect();
+                let finalizable = states
+                    .iter()
+                    .filter(|(submitted, finalized, challenged, over)| {
+                        *submitted && !finalized && !challenged && *over
+                    })
+                    .count();
+
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (sends, failures) = runtime.block_on(async {
+                    let (rpc_url, stub) = serve_stub_chain(results, true).await;
+                    let chain_cb = chain_breaker();
+                    run_auto_finalize(&rpc_url, &chain_cb).await;
+                    (
+                        stub.estimate_gas_calls.load(Ordering::SeqCst),
+                        chain_cb.consecutive_failures(),
+                    )
+                });
+                prop_assert_eq!(sends, finalizable.min(3));
+                prop_assert_eq!(failures as usize, finalizable.min(3));
+            }
+        }
+    }
 }

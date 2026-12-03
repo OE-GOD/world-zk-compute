@@ -3372,4 +3372,153 @@ rpc_url = "https://rpc.example.com"
             errors
         );
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The keys the uncommented example file sets
+        fn example_keys() -> Vec<String> {
+            uncommented_example()
+                .lines()
+                .filter_map(|line| line.split_once(" = ").map(|(k, _)| k.trim().to_string()))
+                .collect()
+        }
+
+        fn toml_value() -> impl Strategy<Value = String> {
+            prop_oneof![
+                any::<u32>().prop_map(|n| n.to_string()),
+                any::<bool>().prop_map(|b| b.to_string()),
+                "[a-z0-9./:]{0,12}".prop_map(|s| format!("\"{s}\"")),
+            ]
+        }
+
+        /// A secret that cannot be part of the TOML grammar's own words
+        fn secret() -> impl Strategy<Value = String> {
+            "Q[A-Z0-9]{11}"
+        }
+
+        proptest! {
+            /// A key the file format does not know, at the top level or in a
+            /// [[models]] table, is an error that names the key, whatever the
+            /// name and the value. The same file without it parses.
+            #[test]
+            fn prop_unknown_key_is_rejected_and_named(
+                key in "[a-z][a-z0-9_]{0,20}",
+                value in toml_value(),
+                in_models in any::<bool>(),
+            ) {
+                prop_assume!(!example_keys().contains(&key));
+                let base = uncommented_example();
+                prop_assert!(ConfigFile::from_toml_str(&base).is_ok());
+
+                let toml = if in_models {
+                    format!(
+                        "{base}\n\n[[models]]\nname = \"extra\"\npath = \"./extra.json\"\n{key} = {value}\n"
+                    )
+                } else {
+                    format!("{key} = {value}\n{base}")
+                };
+                let err = match ConfigFile::from_toml_str(&toml) {
+                    Ok(_) => return Err(TestCaseError::fail(format!("`{key}` was accepted"))),
+                    Err(e) => e.to_string(),
+                };
+                prop_assert!(
+                    err.contains(&format!("unknown field `{key}`")),
+                    "error does not name `{}`: {}", key, err
+                );
+            }
+
+            /// A config file whose value is malformed, mistyped or
+            /// unterminated is refused with a TOML parse error that does not
+            /// quote the value: the secret in it is not in the error.
+            #[test]
+            fn prop_toml_error_does_not_quote_a_value(
+                secret in secret(),
+                key in prop::sample::select(vec![
+                    "rpc_url",
+                    "webhook_url",
+                    "private_key",
+                    "enclave_url",
+                    "prover_max_retries",
+                    "dry_run",
+                ]),
+                form in 0u8..7,
+                comment_lines in 0usize..3,
+            ) {
+                let line = match form {
+                    0 => format!("{key} = \"https://h.example.com/{secret}"),
+                    1 => format!("{key} = https://h.example.com/{secret}"),
+                    2 => format!("{key} = [\"{secret}\"]"),
+                    3 => format!("{key} = {{ a = \"{secret}\" }}"),
+                    4 => format!("{key} = \"x\" \"{secret}\""),
+                    5 => format!("{key} = '''{secret}\nmore"),
+                    _ => format!("{key} = {secret}"),
+                };
+                let toml = format!("{}{line}\n", "# comment\n".repeat(comment_lines));
+                // Every form is malformed for every key (unterminated string,
+                // bare word, array or table where a string or bool belongs,
+                // two strings, unterminated literal; prover_max_retries is not
+                // a file key at all), so each must be refused.
+                let err = match ConfigFile::from_toml_str(&toml) {
+                    Ok(_) => return Err(TestCaseError::fail(format!("accepted: {toml}"))),
+                    Err(e) => format!("{e:#}"),
+                };
+                prop_assert!(err.contains("Failed to parse TOML"), "{}", err);
+                prop_assert!(!err.contains(&secret), "{} -> {}", toml, err);
+            }
+
+            /// A validation error for an RPC or webhook URL with the wrong
+            /// scheme does not repeat the URL, which can hold a key or token.
+            #[test]
+            fn prop_validation_errors_do_not_quote_urls(
+                secret in secret(),
+                scheme in prop::sample::select(vec!["", "ws://", "wss://", "ftp://", "htp://", "HTTPS://"]),
+                host in "[a-z]{1,10}\\.[a-z]{2,4}",
+                webhook in any::<bool>(),
+            ) {
+                let url = format!("{scheme}{host}/v2/{secret}");
+                let mut config = make_valid_config();
+                if webhook {
+                    config.webhook_url = Some(url.clone());
+                } else {
+                    config.rpc_url = url.clone();
+                }
+                let errors = config.validate().expect_err("a bad scheme must be refused").join("\n");
+                prop_assert!(!errors.contains(&secret), "{} -> {}", url, errors);
+            }
+        }
+
+        proptest! {
+            /// Every accepted spelling of a boolean, in any letter case, reads
+            /// as its value; anything else is an error that names the variable
+            /// but not the value.
+            #[test]
+            fn prop_parse_bool_reads_every_spelling(
+                word in prop::sample::select(vec![
+                    ("true", true), ("1", true), ("yes", true), ("on", true),
+                    ("false", false), ("0", false), ("no", false), ("off", false),
+                ]),
+                upper in prop::collection::vec(any::<bool>(), 5),
+                other in "[a-zA-Z0-9 ]{1,8}",
+            ) {
+                let (spelling, value) = word;
+                let cased: String = spelling
+                    .chars()
+                    .zip(&upper)
+                    .map(|(c, up)| if *up { c.to_ascii_uppercase() } else { c })
+                    .collect();
+                prop_assert_eq!(parse_bool("DRY_RUN", &cased).unwrap(), Some(value), "{}", cased);
+
+                let known = ["true", "1", "yes", "on", "false", "0", "no", "off"];
+                if !known.contains(&other.to_ascii_lowercase().as_str()) {
+                    let err = format!("{:#}", parse_bool("DRY_RUN", &other).unwrap_err());
+                    prop_assert_eq!(
+                        err,
+                        "DRY_RUN must be one of true, false, 1, 0, yes, no, on, off"
+                    );
+                }
+            }
+        }
+    }
 }
