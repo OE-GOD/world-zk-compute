@@ -1212,4 +1212,190 @@ mod tests {
         let err = run_server_with_config(model, config).await.unwrap_err();
         assert_eq!(err.to_string(), "Model has no trees");
     }
+
+    /// Property tests of the proof slots, the timeout and the panic answer, over
+    /// random permit counts, job counts, durations and panic messages.
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Condvar;
+
+        /// A single-threaded runtime, like the server's with one worker: a job run
+        /// on its thread instead of the blocking pool would stop its timers.
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Counts of jobs that gave a result, were refused as busy, or failed.
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            done: usize,
+            busy: usize,
+            failed: usize,
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// With k permits and n jobs started together that all block until
+            /// released, min(n, k) jobs run and the others are refused as busy at
+            /// once; no more than k run at the same time, and every permit is free
+            /// again at the end.
+            #[test]
+            fn prop_jobs_beyond_the_permits_are_refused_not_queued(
+                num_permits in 1usize..4,
+                num_jobs in 1usize..9,
+            ) {
+                let (outcome, most_at_once, free_after) = runtime().block_on(async move {
+                    let shared = permits(num_permits);
+                    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                    let running = Arc::new(AtomicUsize::new(0));
+                    let most = Arc::new(AtomicUsize::new(0));
+                    let mut handles = Vec::new();
+                    for _ in 0..num_jobs {
+                        let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                        handles.push(tokio::spawn(run_proof_job(
+                            shared.clone(),
+                            Duration::ZERO,
+                            move || {
+                                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                                most.fetch_max(now, Ordering::SeqCst);
+                                let (lock, released) = &*gate;
+                                let mut open = lock.lock().unwrap();
+                                while !*open {
+                                    open = released.wait(open).unwrap();
+                                }
+                                drop(open);
+                                running.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            },
+                        )));
+                    }
+                    // Every job reaches its permit before any is released.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                    let mut outcome = Outcome { done: 0, busy: 0, failed: 0 };
+                    for handle in handles {
+                        match handle.await.unwrap() {
+                            Ok(()) => outcome.done += 1,
+                            Err(ProofJobError::Busy) => outcome.busy += 1,
+                            Err(_) => outcome.failed += 1,
+                        }
+                    }
+                    (outcome, most.load(Ordering::SeqCst), shared.available_permits())
+                });
+                let started = num_jobs.min(num_permits);
+                prop_assert_eq!(
+                    outcome,
+                    Outcome { done: started, busy: num_jobs - started, failed: 0 }
+                );
+                prop_assert!(most_at_once <= num_permits);
+                prop_assert_eq!(free_after, num_permits);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            /// A job that runs longer than the timeout is answered TimedOut while it
+            /// still runs, and keeps its permit until it ends.
+            #[test]
+            fn prop_long_job_times_out_while_running_and_keeps_its_permit(
+                job_ms in 150u64..250,
+                timeout_ms in 5u64..40,
+            ) {
+                let (timed_out, ended_first, held, released) = runtime().block_on(async move {
+                    let shared = permits(1);
+                    let ended = Arc::new(AtomicBool::new(false));
+                    let flag = ended.clone();
+                    let result = run_proof_job(
+                        shared.clone(),
+                        Duration::from_millis(timeout_ms),
+                        move || {
+                            std::thread::sleep(Duration::from_millis(job_ms));
+                            flag.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .await;
+                    let timed_out = matches!(result, Err(ProofJobError::TimedOut));
+                    let ended_first = ended.load(Ordering::SeqCst);
+                    let held = shared.available_permits() == 0;
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while shared.available_permits() == 0 && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    (timed_out, ended_first, held, shared.available_permits() == 1)
+                });
+                prop_assert!(timed_out, "the job was not answered TimedOut");
+                prop_assert!(!ended_first, "the answer came only after the job ended");
+                prop_assert!(held, "the timed-out job gave up its permit while running");
+                prop_assert!(released, "the permit was not freed when the job ended");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// A job that ends within the timeout (or with none) gives its own value
+            /// and frees its permit.
+            #[test]
+            fn prop_quick_job_returns_its_value_and_frees_its_permit(
+                value: u32,
+                timeout_ms in prop_oneof![Just(0u64), 1000u64..5000],
+            ) {
+                let (got, free) = runtime().block_on(async move {
+                    let shared = permits(1);
+                    let result =
+                        run_proof_job(shared.clone(), Duration::from_millis(timeout_ms), move || {
+                            Ok(value)
+                        })
+                        .await;
+                    (result.ok(), shared.available_permits())
+                });
+                prop_assert_eq!(got, Some(value));
+                prop_assert_eq!(free, 1);
+            }
+
+            /// Whatever a proof panics with, the single-proof answer (used by /prove
+            /// and /prove/bundle) and the /prove/batch answer are both 500 with the
+            /// fixed message, which never carries the panic text, and the permit is
+            /// freed.
+            #[test]
+            fn prop_panic_answer_never_carries_the_panic_text(
+                message in "[a-zA-Z0-9]{6,24}",
+                timeout_ms in prop_oneof![Just(0u64), 1000u64..5000],
+            ) {
+                type Mapper = fn(ProofJobError, Duration) -> (StatusCode, Json<ErrorResponse>);
+                let mappers: [(&str, Mapper); 2] =
+                    [("single", single_proof_error), ("batch", batch_proof_error)];
+                for (route, mapper) in mappers {
+                    let text = message.clone();
+                    let (err, free) = runtime().block_on(async move {
+                        let shared = permits(1);
+                        let result = run_proof_job(
+                            shared.clone(),
+                            Duration::from_millis(timeout_ms),
+                            move || -> anyhow::Result<()> { std::panic::panic_any(text) },
+                        )
+                        .await;
+                        (result.err(), shared.available_permits())
+                    });
+                    prop_assert_eq!(free, 1);
+                    let Some(err) = err else {
+                        return Err(TestCaseError::fail("the job panicked, it cannot succeed"));
+                    };
+                    let (status, Json(body)) = mapper(err, Duration::ZERO);
+                    prop_assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{} route", route);
+                    prop_assert_eq!(&body.error, PROOF_PANIC_MESSAGE, "{} route", route);
+                    prop_assert!(!body.error.contains(&message), "{} route", route);
+                }
+            }
+        }
+    }
 }
