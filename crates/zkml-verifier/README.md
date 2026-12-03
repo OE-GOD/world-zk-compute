@@ -1,8 +1,8 @@
 # zkml-verifier
 
-Chain-agnostic GKR+Hyrax zero-knowledge proof verifier for ML inference.
+Chain-agnostic GKR+Hyrax proof verifier for ML inference.
 
-This crate implements a complete GKR (Goldwasser-Kalai-Rothblum) interactive
+This crate implements a GKR (Goldwasser-Kalai-Rothblum) interactive
 proof verifier over BN254 field arithmetic, paired with a Hyrax polynomial
 commitment scheme. It can verify proofs produced by the
 [Remainder](https://github.com/OE-GOD/world-zk-compute) prover for

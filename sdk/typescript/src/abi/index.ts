@@ -7701,6 +7701,11 @@ export const proverRegistryAbi = [
   },
   {
     "type": "error",
+    "name": "RevealTooLate",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "SafeERC20FailedOperation",
     "inputs": [
       {

@@ -156,6 +156,54 @@ sol! {
             address challenger;
         }
 
+        // Every custom error the contract can revert with (its own, and those
+        // of the contracts it inherits from and the libraries it calls), so
+        // that revert data decodes as `TEEMLVerifierErrors`
+        error AlreadyChallenged();
+        error AlreadyFinalized();
+        error AlreadyInitialized();
+        error AlreadyRegistered();
+        error AlreadyResolved();
+        error AlreadyRevoked();
+        error AmountTooHigh();
+        error ChallengeWindowClosed();
+        error ChallengeWindowNotPassed();
+        error DeadlineNotReached();
+        error ECDSAInvalidSignature();
+        error ECDSAInvalidSignatureLength(uint256 length);
+        error ECDSAInvalidSignatureS(bytes32 s);
+        error EnclaveNotActive();
+        error EnforcedPause();
+        error ExpectedPause();
+        error HybridNotEnabled();
+        error InsufficientBond();
+        error InsufficientStake();
+        error InvalidAddress();
+        error InvalidImplementation();
+        error MaxExtensionsReached();
+        error NoVerifierSet();
+        error NotAdmin();
+        error NotChallenged();
+        error NotInitializing();
+        error NotRegistered();
+        error NotSubmitter();
+        error NotTimelocked();
+        error PayoutFailed();
+        error ReentrancyGuardReentrantCall();
+        error ResultExists();
+        error ResultIsChallenged();
+        error ResultNotFound();
+        error StakeReturnFailed();
+        error UUPSUnauthorizedCallContext();
+        error UnregisteredEnclave();
+        error UpgradeCallFailed();
+        error UpgradeToNonUUPS(address newImplementation);
+        error WindowTooLong();
+        error WindowTooShort();
+        error ZeroAddress();
+        error ZeroAmount();
+        error ZeroEnclaveKey();
+
         event EnclaveRegistered(address indexed enclaveKey, bytes32 enclaveImageHash);
         event EnclaveRevoked(address indexed enclaveKey);
         event ResultSubmitted(bytes32 indexed resultId, bytes32 indexed modelHash, bytes32 inputHash, address indexed submitter);

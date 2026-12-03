@@ -1,6 +1,6 @@
 # World ZK Compute
 
-> **Status, October 2026: don't rely on the security claims in this README.** A review of the code found that the model's parameters are public inputs in every proof, so model weights are not kept private. The Solidity, Stylus and Rust verifiers skip the check that ties each GKR layer's sumcheck to the claim from the previous layer, so their soundness isn't established. The TEE dispute flow accepts proofs unrelated to the disputed result and pays the challenger when verification fails. The random-forest and neural-network converters can produce verified proofs of the wrong class, and logistic regression crashes before proving. The contracts were only deployed on testnets. The rest of this README describes the intended design. Details: [the retraction note on my April 2026 post](https://oe-god.github.io/2026/04/18/zkml/).
+> **Status, October 2026: don't rely on the security claims in this README.** A review of the code found that the model's parameters are public inputs in every proof, so model weights are not kept private. The Solidity, Stylus and Rust verifiers skip the check that ties each GKR layer's sumcheck to the claim from the previous layer, so their soundness isn't established. The TEE dispute flow accepts proofs unrelated to the disputed result and pays the challenger when verification fails. The random-forest and neural-network converters can produce verified proofs of the wrong class, and logistic regression crashes before proving. The on-chain proof verifier, `RemainderVerifier`, is 136,142 bytes, over the 24,576-byte contract size limit of Ethereum, Arbitrum and World Chain, so it can only run on a chain with that limit turned off; most of its batch-verification steps are also over Ethereum mainnet's 16,777,216 gas per-transaction cap. The contracts were only deployed on testnets. The rest of this README describes the intended design. Details: [the retraction note on my April 2026 post](https://oe-god.github.io/2026/04/18/zkml/).
 
 Cryptographic proof that AI models produce correct outputs. Verify ML inference without re-executing the model.
 
@@ -116,9 +116,9 @@ docs/                   Full documentation
 | Verification Path | Gas Cost | Transactions | Use Case |
 |-------------------|----------|-------------|----------|
 | REST API | Free | N/A | Off-chain audit, compliance |
-| Stylus + Groth16 Hybrid | ~3-6M gas | 1 | On-chain dispute (Arbitrum) |
-| Multi-tx Batch | <30M gas/tx | 15 | On-chain dispute (Ethereum L1) |
-| Direct GKR+Hyrax | ~254M gas | 1 | High-gas-limit chains |
+| Stylus + Groth16 Hybrid | ~3-6M gas (estimate, not measured) | 1 | On-chain dispute (Arbitrum) |
+| Multi-tx Batch | <30M gas/tx | 19 | On-chain dispute; over the 16.8M per-tx cap of Ethereum mainnet |
+| Direct GKR+Hyrax | about 198M gas | 1 | High-gas-limit chains |
 
 ## Supported Models
 

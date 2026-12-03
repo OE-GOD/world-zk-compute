@@ -17,7 +17,10 @@ import "../src/tee/TEEMLVerifier.sol";
 ///      - Validates chain ID (must be 480)
 ///      - Requires explicit ADMIN_ADDRESS (no deployer-as-admin)
 ///      - Requires STAKING_TOKEN (no placeholder token)
-///      - 2-step ownership transfer to ADMIN_ADDRESS
+///      - Hands control to ADMIN_ADDRESS: ProgramRegistry, ProverReputation,
+///        ProverRegistry and ExecutionEngine are Ownable2Step (ADMIN_ADDRESS must
+///        call acceptOwnership()); RemainderVerifier and TEEMLVerifier use the
+///        one-step changeAdmin(), so ADMIN_ADDRESS is admin as soon as it runs
 ///
 ///   Usage:
 ///     DEPLOYER_PRIVATE_KEY=0x... \
@@ -166,7 +169,7 @@ contract DeployWorldChainMainnet is Script {
         c.engine.transferOwnership(adminAddr);
         c.teeVerifier.changeAdmin(adminAddr);
 
-        console.log("  Ownership transfer initiated for all 6 contracts");
+        console.log("  Admin changed on 2 verifiers; ownership transfer pending acceptance on 4 contracts");
     }
 
     function _printSummary(Contracts memory c) private pure {
@@ -182,7 +185,7 @@ contract DeployWorldChainMainnet is Script {
         console.log("  TEEMLVerifier:    ", address(c.teeVerifier));
         console.log("");
         console.log("Post-deployment checklist:");
-        console.log("  1. Admin calls acceptOwnership() on all 6 contracts");
+        console.log("  1. Admin calls acceptOwnership() on the 4 Ownable2Step contracts");
         console.log("  2. Admin pauses contracts until circuit registration is verified");
         console.log("  3. Register ML programs via ProgramRegistry.registerProgram(...)");
         console.log("  4. Admin calls unpause() to enable operations");

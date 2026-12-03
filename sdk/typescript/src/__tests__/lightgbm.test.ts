@@ -720,6 +720,56 @@ describe('LightGBMConverter - Error cases', () => {
     expect(() => LightGBMConverter.fromJSON(JSON.stringify(data))).toThrow(/num_features must be positive/);
   });
 
+  // One malformed numeric field per row; each used to be coerced silently.
+  describe('malformed numeric fields', () => {
+    function splitModel(overrides: Record<string, unknown>, top: Record<string, unknown> = {}) {
+      return JSON.stringify({
+        num_class: 1,
+        max_feature_idx: 1,
+        ...top,
+        tree_info: [{
+          tree_structure: {
+            split_index: 0,
+            split_feature: 0,
+            threshold: 1.0,
+            decision_type: '<=',
+            left_child: { leaf_index: 0, leaf_value: 0.1 },
+            right_child: { leaf_index: 1, leaf_value: 0.2 },
+            ...overrides,
+          },
+        }],
+      });
+    }
+
+    it.each([
+      ['missing threshold', { threshold: undefined }, /threshold must be a finite number/],
+      ['string threshold', { threshold: 'abc' }, /threshold must be a finite number/],
+      ['null threshold', { threshold: null }, /threshold must be a finite number/],
+      ['missing split_feature', { split_feature: undefined }, /split_feature must be an integer/],
+      ['fractional split_feature', { split_feature: 0.5 }, /split_feature must be an integer/],
+      ['string split_feature', { split_feature: '0' }, /split_feature must be an integer/],
+      ['string leaf_value', { left_child: { leaf_index: 0, leaf_value: 'x' } }, /leaf_value must be a finite number/],
+      ['null leaf_value', { left_child: { leaf_index: 0, leaf_value: null } }, /leaf_value must be a finite number/],
+    ] as const)('rejects a %s', (_name, overrides, pattern) => {
+      const json = splitModel(overrides as Record<string, unknown>);
+      expect(() => LightGBMConverter.fromJSON(json)).toThrow(ModelParseError);
+      expect(() => LightGBMConverter.fromJSON(json)).toThrow(pattern);
+    });
+
+    it.each([
+      ['fractional', 0.5],
+      ['string', '1'],
+    ] as const)('rejects a %s max_feature_idx', (_name, value) => {
+      const json = splitModel({}, { max_feature_idx: value });
+      expect(() => LightGBMConverter.fromJSON(json)).toThrow(/max_feature_idx must be an integer/);
+    });
+
+    it('rejects a max_feature_idx too large for a u32 feature count', () => {
+      const json = splitModel({}, { max_feature_idx: 2 ** 32 });
+      expect(() => LightGBMConverter.fromJSON(json)).toThrow(/fit in a u32/);
+    });
+  });
+
   it('should accept decision_type "<"', () => {
     const data = {
       num_class: 1,
@@ -769,6 +819,16 @@ describe('LightGBMConverter - Input validation', () => {
     const longId = ('0x' + 'ff'.repeat(33)) as `0x${string}`;
     expect(() => conv.addSample(longId, [1.0, 2.0, 3.0, 4.0])).toThrow(InputValidationError);
     expect(() => conv.addSample(longId, [1.0, 2.0, 3.0, 4.0])).toThrow(/too long/);
+  });
+
+  it('should throw on a hex ID with non-hex characters', () => {
+    const conv = makeConverter();
+    const badId = ('0x' + 'zz'.repeat(32)) as `0x${string}`;
+    expect(() => conv.addSample(badId, [1.0, 2.0, 3.0, 4.0])).toThrow(InputValidationError);
+    expect(() => conv.addSample(badId, [1.0, 2.0, 3.0, 4.0])).toThrow(/non-hex/);
+    // A single bad nibble after valid ones (parseInt would read '1g' as 1).
+    const halfBad = ('0x' + '00'.repeat(31) + '1g') as `0x${string}`;
+    expect(() => conv.addSample(halfBad, [1.0, 2.0, 3.0, 4.0])).toThrow(/non-hex/);
   });
 
   it('should throw on NaN feature', () => {
@@ -873,7 +933,7 @@ describe('LightGBMConverter - Input digest', () => {
 // ============================================================================
 
 describe('LightGBMConverter - Edge cases', () => {
-  it('should handle leaf with no leaf_value (defaults to 0)', () => {
+  it('should reject a leaf with no leaf_value', () => {
     const data = {
       num_class: 1,
       max_feature_idx: 0,
@@ -884,8 +944,8 @@ describe('LightGBMConverter - Edge cases', () => {
         },
       }],
     };
-    const converter = LightGBMConverter.fromJSON(JSON.stringify(data));
-    expect(converter.model.trees[0][0].leafValue).toBeCloseTo(0.0);
+    expect(() => LightGBMConverter.fromJSON(JSON.stringify(data))).toThrow(ModelParseError);
+    expect(() => LightGBMConverter.fromJSON(JSON.stringify(data))).toThrow(/leaf_value must be a finite number/);
   });
 
   it('should handle large leaf values', () => {

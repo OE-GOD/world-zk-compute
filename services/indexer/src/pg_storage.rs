@@ -7,7 +7,9 @@
 //! # Configuration
 //!
 //! Set `DB_TYPE=postgres` and `DATABASE_URL=postgres://user:pass@host/db` in the
-//! environment to activate this backend.
+//! environment to activate this backend. Add `?sslmode=require` to the URL to
+//! refuse plaintext connections (the default, `prefer`, falls back to
+//! plaintext); `sslmode=verify-full` also checks the server certificate.
 //!
 //! # Usage
 //!
@@ -211,6 +213,9 @@ impl PgStorageConfig {
     }
 }
 
+/// Advisory lock key for `PgStorage::init_tables` (any fixed value works).
+const INIT_TABLES_LOCK_KEY: i64 = 0x7a6b_6d6c_0001;
+
 impl PgStorage {
     /// Create a new `PgStorage` connected to the given `database_url`.
     ///
@@ -269,6 +274,15 @@ impl PgStorage {
     /// (events + sync_state) and the results/indexer_state tables needed by
     /// the Storage trait.
     async fn init_tables(&self) -> anyhow::Result<()> {
+        // One transaction holding an advisory lock: two processes running
+        // `CREATE TABLE IF NOT EXISTS` on one database at once can both find a
+        // table missing, and then one of them fails. The lock makes them take turns.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(INIT_TABLES_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+
         // Events table (from migration 001_init.sql)
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS events (
@@ -283,7 +297,7 @@ impl PgStorage {
                 UNIQUE(tx_hash, log_index)
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         for ddl in &[
@@ -291,7 +305,7 @@ impl PgStorage {
             "CREATE INDEX IF NOT EXISTS idx_events_type ON events(event_type)",
             "CREATE INDEX IF NOT EXISTS idx_events_result_id ON events(result_id)",
         ] {
-            sqlx::query(ddl).execute(&self.pool).await?;
+            sqlx::query(ddl).execute(&mut *tx).await?;
         }
 
         // Sync state table
@@ -302,11 +316,11 @@ impl PgStorage {
                 updated_at TIMESTAMPTZ DEFAULT NOW()
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query("INSERT INTO sync_state (id, last_block) VALUES (1, 0) ON CONFLICT DO NOTHING")
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         // Results table (Storage trait)
@@ -323,7 +337,7 @@ impl PgStorage {
                 challenger TEXT
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
         // Indexer state table (Storage trait)
@@ -333,19 +347,10 @@ impl PgStorage {
                 value TEXT NOT NULL
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
 
-        Ok(())
-    }
-
-    /// Run the initial migration from the SQL file. This is a convenience
-    /// method for deployments that want to auto-migrate without running the
-    /// SQL file manually.
-    pub async fn run_migrations(&self) -> anyhow::Result<()> {
-        sqlx::query(include_str!("../migrations/001_init.sql"))
-            .execute(&self.pool)
-            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -727,7 +732,16 @@ impl PgStorage {
             .fetch_one(&self.pool)
             .await;
 
-        row.ok().and_then(|(c,)| u64::try_from(c).ok()).unwrap_or(0)
+        match row {
+            Ok((c,)) => u64::try_from(c).unwrap_or(0),
+            Err(e) => {
+                // The trait gives no way to return the error; log it so a 0
+                // is not mistaken for an empty table (/ready reports the
+                // outage through check_connectivity).
+                tracing::error!("get_total_results query failed - returning 0: {e}");
+                0
+            }
+        }
     }
 }
 
@@ -896,6 +910,49 @@ mod tests {
     // Unit tests (no PostgreSQL instance required)
     // -----------------------------------------------------------------------
 
+    /// With `sslmode=require`, sqlx built with TLS sends the 8-byte
+    /// SSLRequest first. Built without TLS, it fails before sending
+    /// anything, so this test fails if the TLS feature is dropped.
+    #[tokio::test]
+    async fn test_sslmode_require_sends_ssl_request() {
+        use sqlx::postgres::PgConnectOptions;
+        use sqlx::ConnectOptions as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8];
+            let read = sock.read_exact(&mut buf).await.map(|_| buf);
+            // Answer "N" (no TLS) so the client stops here.
+            let _ = sock.write_all(b"N").await;
+            read
+        });
+
+        let opts: PgConnectOptions = format!("postgres://u:p@127.0.0.1:{port}/db?sslmode=require")
+            .parse()
+            .unwrap();
+        let err = opts
+            .connect()
+            .await
+            .expect_err("fake server never completes a handshake");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("without TLS support"),
+            "sqlx was built without TLS: {msg}"
+        );
+
+        let received = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server task timed out")
+            .unwrap()
+            .expect("client sent no SSLRequest");
+        // Length 8, then request code 80877103 (0x04d2162f).
+        assert_eq!(received, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+        assert!(msg.contains("server does not support TLS"), "{msg}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_check_connectivity_gives_up_after_its_own_timeout_not_the_acquire_timeout() {
         // Nothing listens on port 1. The pool would retry for the default
@@ -931,6 +988,56 @@ mod tests {
         };
 
         assert!(storage.check_connectivity().is_err());
+    }
+
+    /// A storage whose pool points at a port nothing listens on.
+    fn unreachable_storage() -> PgStorage {
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(1))
+            .connect_lazy("postgres://indexer:pw@127.0.0.1:1/indexer")
+            .unwrap();
+        PgStorage {
+            pool,
+            last_indexed_block: AtomicU64::new(0),
+        }
+    }
+
+    /// Collects what the `tracing` macros print on this thread until the
+    /// returned guard is dropped.
+    fn capture_logs() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Sink(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (buf, tracing::subscriber::set_default(subscriber))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_get_total_results_logs_query_error() {
+        // A failed count is logged, not silently reported as 0 rows.
+        let (logs, _guard) = capture_logs();
+        assert_eq!(unreachable_storage().get_total_results(), 0);
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("get_total_results query failed"),
+            "logs: {logs}"
+        );
     }
 
     /// Held by every test that sets or removes DB_TYPE: env vars are
@@ -1205,6 +1312,33 @@ mod tests {
     //   DATABASE_URL=postgres://user:pass@localhost/indexer_test \
     //     cargo test --package tee-indexer pg_storage -- --ignored
     // -----------------------------------------------------------------------
+
+    /// The startup path `main` takes: PgStorage, then the migrations. The first run applies
+    /// migration 1 (several statements in one file); the second reads the applied ids back.
+    #[tokio::test]
+    #[ignore = "requires a running PostgreSQL instance (set DATABASE_URL)"]
+    async fn test_pg_migrations_apply_then_skip() {
+        let url = std::env::var("DATABASE_URL")
+            .expect("DATABASE_URL must be set for PG integration tests");
+        let pg = PgStorage::new(&url).await.unwrap();
+        sqlx::query("DROP TABLE IF EXISTS _migrations")
+            .execute(pg.pool())
+            .await
+            .unwrap();
+
+        super::super::migrations::run_migrations_pg(pg.pool())
+            .await
+            .unwrap();
+        super::super::migrations::run_migrations_pg(pg.pool())
+            .await
+            .unwrap();
+
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id::BIGINT FROM _migrations")
+            .fetch_all(pg.pool())
+            .await
+            .unwrap();
+        assert_eq!(ids, vec![1]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a running PostgreSQL instance (set DATABASE_URL)"]

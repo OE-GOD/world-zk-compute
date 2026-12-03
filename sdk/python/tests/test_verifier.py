@@ -148,16 +148,16 @@ class TestEstimateTransactionCount:
     """Tests for BatchVerifier.estimate_transaction_count()."""
 
     def test_xgboost_88_layers_34_groups(self):
-        """88 compute layers / 8 = 11 continue, 34 groups / 16 = 3 finalize."""
+        """88 compute layers / 6 = 15 continue (ceil), 34 groups / 16 = 3 finalize."""
         result = BatchVerifier.estimate_transaction_count(88, 34)
         assert result["start"] == 1
-        assert result["continue"] == 11
+        assert result["continue"] == 15
         assert result["finalize"] == 3
-        assert result["total"] == 15
+        assert result["total"] == 19
 
     def test_exact_division(self):
         """When layers/groups divide evenly."""
-        result = BatchVerifier.estimate_transaction_count(16, 16)
+        result = BatchVerifier.estimate_transaction_count(12, 16)
         assert result["continue"] == 2
         assert result["finalize"] == 1
         assert result["total"] == 4
@@ -173,14 +173,14 @@ class TestEstimateTransactionCount:
     def test_large_circuit(self):
         """Large circuit with many layers and groups."""
         result = BatchVerifier.estimate_transaction_count(200, 100)
-        assert result["continue"] == 25  # ceil(200/8)
+        assert result["continue"] == 34  # ceil(200/6)
         assert result["finalize"] == 7   # ceil(100/16)
-        assert result["total"] == 33
+        assert result["total"] == 42
 
     def test_just_over_boundary(self):
         """One extra layer/group pushes to next batch."""
-        result = BatchVerifier.estimate_transaction_count(9, 17)
-        assert result["continue"] == 2   # ceil(9/8)
+        result = BatchVerifier.estimate_transaction_count(7, 17)
+        assert result["continue"] == 2   # ceil(7/6)
         assert result["finalize"] == 2   # ceil(17/16)
         assert result["total"] == 5
 

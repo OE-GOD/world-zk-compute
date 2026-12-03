@@ -231,3 +231,107 @@ func TestDAGFixtureRejectsProofWithCommitments(t *testing.T) {
 		t.Fatal("want an error for a proof with commitments, got none")
 	}
 }
+
+func TestBuildDAGAssignmentRejectsOverlongLTensorFlat(t *testing.T) {
+	// oneLayerDAGConfig has no input groups, so its l_tensor_flat slot is empty.
+	w := oneLayerDAGWitness(t, "rlc_betas", `["0x3"]`)
+	w.PublicOutputs.LTensorFlat = []string{"0x1"}
+	if _, err := buildDAGAssignment(oneLayerDAGConfig(), w); err == nil {
+		t.Fatal("an l_tensor_flat longer than the circuit's slot was accepted")
+	}
+}
+
+// configWitness returns a one-layer witness whose single claim is one atom
+// (global index 0) routed in from a compute layer, for dagConfigFromWitness.
+func configWitness(t *testing.T, atomOffsets, ptOffsets, ptData string) *DAGWitnessJSON {
+	t.Helper()
+	raw := fmt.Sprintf(`{
+		"config": {"num_compute_layers": 1},
+		"dag_layers": [{"num_rounds": 1, "degree": 2, "num_claims": 1}],
+		"dag_circuit_description": {
+			"atomOffsets": %s,
+			"ptOffsets": %s,
+			"ptData": %s,
+			"incomingOffsets": [0, 1],
+			"incomingAtomIdx": [0]
+		}
+	}`, atomOffsets, ptOffsets, ptData)
+	var w DAGWitnessJSON
+	if err := json.Unmarshal([]byte(raw), &w); err != nil {
+		t.Fatalf("test witness JSON: %v", err)
+	}
+	return &w
+}
+
+func TestDAGConfigFromWitnessResolvesAtomSource(t *testing.T) {
+	config, err := dagConfigFromWitness(configWitness(t, `[0, 1]`, `[0, 1]`, `[0]`))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := config.PointTemplateSources[0][0]; got != 0 {
+		t.Fatalf("source layer = %d, want 0", got)
+	}
+	if got := config.PointTemplates[0][0]; len(got) != 1 || got[0] != 0 {
+		t.Fatalf("point template = %v, want [0]", got)
+	}
+}
+
+func TestDAGConfigFromWitnessRejectsAtomWithNoSourceLayer(t *testing.T) {
+	// Atom 0 lies outside every compute layer's atom range [5, 6).
+	if _, err := dagConfigFromWitness(configWitness(t, `[5, 6]`, `[0, 1]`, `[0]`)); err == nil {
+		t.Fatal("an atom with no source layer was accepted")
+	}
+}
+
+func TestDAGConfigFromWitnessRejectsNegativePointLength(t *testing.T) {
+	// Atom 0's point spans ptOffsets [1, 0): a negative length.
+	if _, err := dagConfigFromWitness(configWitness(t, `[0, 1]`, `[1, 0]`, `[0]`)); err == nil {
+		t.Fatal("a negative point length was accepted")
+	}
+}
+
+func TestDAGConfigFromWitnessRejectsNegativeClaimCount(t *testing.T) {
+	w := configWitness(t, `[0, 1]`, `[0, 1]`, `[0]`)
+	w.DAGLayers[0].NumClaims = -1
+	if _, err := dagConfigFromWitness(w); err == nil {
+		t.Fatal("a negative claim count was accepted")
+	}
+}
+
+// pubClaimWitness returns a witness for oneLayerDAGConfig plus one public
+// claim whose point comes from atom 0, routed into the one uncommitted input
+// layer; atomOffsets sets which compute layer produced that atom.
+func pubClaimWitness(t *testing.T, atomOffsets []int) (DAGCircuitConfig, *DAGWitnessJSON) {
+	t.Helper()
+	config := oneLayerDAGConfig()
+	config.NumPublicClaims = 1
+	config.PubClaimNumVars = []int{1}
+	w := oneLayerDAGWitness(t, "rlc_betas", `["0x3"]`)
+	w.PublicInputs.Layers[0].Bindings = []string{"0x9"}
+	w.PublicOutputs.MleEvals = []string{"0x1"}
+	d := &w.DAGCircuitDescription
+	d.InputIsCommitted = []bool{false}
+	d.IncomingOffsets = []int{0, 0, 1}
+	d.IncomingAtomIdx = []int{0}
+	d.AtomOffsets = atomOffsets
+	d.PtOffsets = []int{0, 1}
+	d.PtData = []int{0}
+	return config, w
+}
+
+func TestBuildDAGAssignmentResolvesPubClaimPointFromSourceLayer(t *testing.T) {
+	a, err := buildDAGAssignment(pubClaimWitness(t, []int{0, 1}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := a.PubClaimPoints[0][0].(*big.Int); got.Cmp(big.NewInt(9)) != 0 {
+		t.Fatalf("public claim point = %v, want 9", got)
+	}
+}
+
+func TestBuildDAGAssignmentRejectsPubClaimAtomWithNoSourceLayer(t *testing.T) {
+	// Atom 0 lies outside every compute layer's atom range [5, 6).
+	if _, err := buildDAGAssignment(pubClaimWitness(t, []int{5, 6})); err == nil {
+		t.Fatal("a public claim atom with no source layer was accepted")
+	}
+}

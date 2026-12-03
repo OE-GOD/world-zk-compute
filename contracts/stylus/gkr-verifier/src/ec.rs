@@ -488,6 +488,7 @@ fn ec_mul_native(input: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::field::Fq;
+    use crate::test_utils::panic_message;
 
     // BN254 G1 generator
     fn g1() -> G1Point {
@@ -694,5 +695,105 @@ mod tests {
         let result = inner_product(&a, &b);
         // 2*4 + 3*5 = 8 + 15 = 23
         assert_eq!(result, Fr::from_u64(23));
+    }
+
+    fn on_curve(x: &U256, y: &U256) -> bool {
+        let (x, y) = (Fq::new(*x), Fq::new(*y));
+        y.square() == x.square().mul(&x).add(&Fq::from_u64(3))
+    }
+
+    fn reduce(mut v: U256) -> U256 {
+        while v.gte(&Fq::MODULUS) {
+            v = v.sub_no_mod(&Fq::MODULUS);
+        }
+        v
+    }
+
+    /// The generator (1, 2) with x or y raised by exactly q, (q + 1, 2) and
+    /// (1, q + 2): on the curve if read modulo q, so only the range check can
+    /// refuse it.
+    #[test]
+    fn generator_with_a_coordinate_raised_by_q_is_refused() {
+        let expected = "ec point: coordinate not below q";
+        for p in [
+            G1Point {
+                x: q_plus(1),
+                y: U256::from_u64(2),
+            },
+            G1Point {
+                x: U256::from_u64(1),
+                y: q_plus(2),
+            },
+        ] {
+            assert_eq!(
+                panic_message(|| ec_add(&g1(), &p)).unwrap_or_default(),
+                expected
+            );
+            assert_eq!(
+                panic_message(|| ec_add(&p, &g1())).unwrap_or_default(),
+                expected
+            );
+            assert_eq!(
+                panic_message(|| ec_mul(&p, &U256::ONE)).unwrap_or_default(),
+                expected
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// ecAdd and ecMul refuse a point off y^2 = x^3 + 3 in any operand
+        /// position, as precompiles 0x06 and 0x07 do.
+        #[test]
+        fn prop_points_off_the_curve_are_refused(
+            x in proptest::prelude::any::<[u64; 4]>(),
+            y in proptest::prelude::any::<[u64; 4]>(),
+            s in 1u64..u64::MAX,
+            first in proptest::prelude::any::<bool>(),
+        ) {
+            let (x, y) = (reduce(U256(x)), reduce(U256(y)));
+            let infinity = x.is_zero() && y.is_zero();
+            proptest::prop_assume!(!infinity && !on_curve(&x, &y));
+            let p = G1Point { x, y };
+            let add = if first {
+                panic_message(|| ec_add(&p, &g1()))
+            } else {
+                panic_message(|| ec_add(&g1(), &p))
+            };
+            proptest::prop_assert_eq!(add.unwrap_or_default(), "ec point: not on curve");
+            let mul = panic_message(|| ec_mul(&p, &U256::from_u64(s)));
+            proptest::prop_assert_eq!(mul.unwrap_or_default(), "ec point: not on curve");
+        }
+
+        /// A coordinate of q or more is refused, not reduced: x and x + q
+        /// would otherwise be two encodings of one point.
+        #[test]
+        fn prop_coordinates_not_below_q_are_refused(
+            k in 0u64..1_000_000,
+            use_y in proptest::prelude::any::<bool>(),
+        ) {
+            // The generator (1, 2) with one coordinate raised by q (q + 1 or
+            // q + 2 plus k more): read modulo q it would be on the curve
+            // only for k = 0, the case a single subtraction hid. That case is
+            // also checked on its own in
+            // generator_with_a_coordinate_raised_by_q_is_refused.
+            let c = if use_y { q_plus(2 + k) } else { q_plus(1 + k) };
+            let p = if use_y {
+                G1Point { x: U256::from_u64(1), y: c }
+            } else {
+                G1Point { x: c, y: U256::from_u64(2) }
+            };
+            let expected = "ec point: coordinate not below q";
+            proptest::prop_assert_eq!(panic_message(|| ec_add(&g1(), &p)).unwrap_or_default(), expected);
+            proptest::prop_assert_eq!(panic_message(|| ec_mul(&p, &U256::ONE)).unwrap_or_default(), expected);
+        }
+
+        /// Points on the curve still go through.
+        #[test]
+        fn prop_points_on_the_curve_are_accepted(k in 1u64..u64::MAX) {
+            let p = ec_mul(&g1(), &U256::from_u64(k));
+            proptest::prop_assert!(on_curve(&p.x, &p.y));
+            let q = ec_add(&p, &g1());
+            proptest::prop_assert!(on_curve(&q.x, &q.y));
+        }
     }
 }

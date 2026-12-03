@@ -676,6 +676,7 @@ fn log2(x: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::panic_message;
 
     #[test]
     fn test_mle_point_one_below_word_size_evaluates() {
@@ -712,5 +713,27 @@ mod tests {
     #[should_panic(expected = "L tensor point too long")]
     fn test_l_tensor_half_of_word_size_rejected() {
         compute_rlc_tensor(&[], usize::BITS as usize, &[]);
+    }
+
+    proptest::proptest! {
+        /// Every length that sizes a table by a shift is refused at the word
+        /// size or above with its own check, before the shift.
+        #[test]
+        fn prop_lengths_of_word_size_or_more_are_refused(extra in 0usize..200) {
+            let n = usize::BITS as usize + extra;
+            let point = vec![U256::ZERO; n];
+            proptest::prop_assert_eq!(
+                panic_message(|| evaluate_mle_from_data(&[U256::from_u64(7)], &point)).unwrap_or_default(),
+                "public input point too long"
+            );
+            proptest::prop_assert_eq!(
+                panic_message(|| initialize_tensor(&point)).unwrap_or_default(),
+                "tensor point too long"
+            );
+            proptest::prop_assert_eq!(
+                panic_message(|| compute_rlc_tensor(&[], n, &[])).unwrap_or_default(),
+                "L tensor point too long"
+            );
+        }
     }
 }

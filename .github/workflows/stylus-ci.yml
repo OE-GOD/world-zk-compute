@@ -23,7 +23,8 @@ env:
 jobs:
   stylus:
     name: Stylus GKR Verifier
-    runs-on: ubuntu-latest
+    # binaryen is not packaged for Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -61,6 +62,11 @@ jobs:
         run: cargo test --manifest-path contracts/stylus/gkr-verifier/Cargo.toml --no-default-features
 
       - name: Run E2E integration test (release, ~10s)
+        # The release profile sets panic = "abort" for the WASM build. Tests
+        # need unwind, so without this the library is built twice and the two
+        # copies collide (mismatched serde_json types in the test).
+        env:
+          CARGO_PROFILE_RELEASE_PANIC: unwind
         run: cargo test --manifest-path contracts/stylus/gkr-verifier/Cargo.toml --no-default-features --release -- --ignored
         timeout-minutes: 5
 
@@ -95,7 +101,7 @@ jobs:
           echo "Brotli size OK ($BROTLI_OPT <= $STYLUS_BROTLI_LIMIT)"
 
       - name: Install cargo-stylus
-        run: cargo install cargo-stylus --locked
+        run: cargo install cargo-stylus --version 0.10.10 --locked
 
       - name: Run cargo stylus check
         working-directory: contracts/stylus/gkr-verifier

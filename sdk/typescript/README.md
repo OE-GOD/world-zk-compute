@@ -45,7 +45,7 @@ const client = new Client({
   baseUrl: 'https://api.worldzk.compute/v1', // API base URL
   apiKey: 'your-api-key',                     // Optional API key
   timeout: 30000,                             // Request timeout (ms)
-  maxRetries: 3,                              // Max retry attempts
+  maxRetries: 3,                              // Max attempts (writes: only after 429/503)
 });
 ```
 

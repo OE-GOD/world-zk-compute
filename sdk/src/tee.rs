@@ -73,7 +73,7 @@ impl TEEVerifier {
             .registerEnclave(key, image_hash)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -89,7 +89,7 @@ impl TEEVerifier {
             .revokeEnclave(key)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -142,7 +142,7 @@ impl TEEVerifier {
             .value(stake)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         let result_id = receipt
@@ -177,7 +177,7 @@ impl TEEVerifier {
             .value(bond)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -195,7 +195,7 @@ impl TEEVerifier {
             .finalize(result_id)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -322,7 +322,7 @@ impl TEEVerifier {
             .gas(gas_limit)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok((receipt.transaction_hash, receipt.gas_used))
@@ -338,7 +338,7 @@ impl TEEVerifier {
             .resolveDisputeByTimeout(result_id)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -386,7 +386,7 @@ impl TEEVerifier {
             .changeAdmin(new_admin)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }
@@ -409,7 +409,7 @@ impl TEEVerifier {
             .setTimelock(addr)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }
@@ -432,7 +432,7 @@ impl TEEVerifier {
             .pause()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }
@@ -446,7 +446,7 @@ impl TEEVerifier {
             .unpause()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }

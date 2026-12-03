@@ -166,4 +166,22 @@ mod tests {
             );
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// A feature vector of any wrong length is an error, not a panic, and
+        /// nothing is proved.
+        #[test]
+        fn prop_any_wrong_feature_count_is_an_error(len in 0usize..12) {
+            proptest::prop_assume!(len != 5);
+            let features = serde_json::to_string(&vec![0.4; len]).unwrap();
+            let args = Args::parse_from(["precompute_proof", "--sample", "--features", &features]);
+            let err = std::panic::catch_unwind(|| run(args))
+                .map_err(|_| proptest::test_runner::TestCaseError::fail("run panicked"))?
+                .err()
+                .map(|e| e.to_string());
+            proptest::prop_assert_eq!(err, Some(format!("Expected 5 features, got {}", len)));
+        }
+    }
 }

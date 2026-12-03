@@ -934,7 +934,7 @@ The indexer uses **SQLite** (single-writer) and runs as **1 replica** with `Recr
 **To scale the indexer beyond 1 replica:**
 
 1. Migrate from SQLite to PostgreSQL (the `Storage` trait in `services/indexer/src/main.rs` is designed for swappable backends)
-2. Set `DB_TYPE=postgres` and `DATABASE_URL` to a PostgreSQL connection string
+2. Set `DB_TYPE=postgres` and `DATABASE_URL` to a PostgreSQL connection string (add `?sslmode=require` when the database is not on the same host)
 3. Switch deployment strategy to `RollingUpdate`
 4. Add replicas
 
@@ -1146,7 +1146,7 @@ curl -s http://localhost:8081/health | jq .
 
 **Location:** Configured by `STATE_FILE` env var (default: `./operator-state.json`).
 
-**Warning:** The container images run in `/app` and no manifest sets `STATE_FILE`, so the state file is `/app/operator-state.json` on the container filesystem, which is lost when the container or pod is recreated. For durable state across restarts, mount a volume and point `STATE_FILE` at it.
+**Warning:** The Helm chart and `deploy/k8s/base` set `STATE_FILE=/app/state/operator-state.json` on an `emptyDir` volume, which survives a container restart but not a pod being replaced. The compose files do not set it, so there the state file is `/app/operator-state.json` on the container filesystem, which is lost when the container is recreated. For durable state, mount a persistent volume and point `STATE_FILE` at it.
 
 **Backup:**
 
@@ -1354,18 +1354,16 @@ The operator verifies enclave attestations when `NITRO_VERIFICATION=true`. Attes
 
 ### Attestation Cache TTL
 
-The operator caches verified attestation documents to avoid re-fetching on rapid successive submits. The cache TTL is configured by:
+`ATTESTATION_CACHE_TTL` currently has no effect. The operator keeps a per-process attestation cache, but only `submit` verifies attestation and it does so once per process, so every submit fetches and verifies a fresh document. The setting is still parsed and must be at most 86400:
 
 | Setting | Default | Source |
 |---------|---------|--------|
 | `ATTESTATION_CACHE_TTL` env var | 300 seconds | `services/operator/src/config.rs` |
 | `attestation_cache_ttl` in TOML | 300 seconds | Config file |
 
-When the cache expires, the next submit triggers a fresh attestation fetch and verification.
-
 ### What Happens When Attestation Expires
 
-1. **Cached attestation expires (normal operation):** The operator transparently re-fetches and re-verifies the attestation. No manual action needed. This happens automatically on the next submit when the cache age exceeds `ATTESTATION_CACHE_TTL`.
+1. **Each submit (normal operation):** The operator fetches and verifies a fresh attestation. No manual action needed.
 
 2. **Enclave attestation document too old (freshness check fails):** The operator receives a fresh document from the enclave on each fetch request, so freshness failures are rare. If they occur, it means the enclave is returning stale cached documents internally. Resolution: restart the enclave.
 
@@ -1466,7 +1464,7 @@ The watchdog runs every 30 seconds and updates `GET /health/detailed`. If the wa
 | `WATCHDOG_ENABLED` | Enclave | `true` |
 | `DB_PATH` | Indexer | `./indexer.db` |
 | `DB_TYPE` | Indexer | `sqlite` |
-| `DATABASE_URL` | Indexer | (required if DB_TYPE=postgres) |
+| `DATABASE_URL` | Indexer | (required if DB_TYPE=postgres; add `?sslmode=require` for TLS) |
 | `POLL_INTERVAL_SECS` | Indexer | `12` |
 
 ### Essential Commands

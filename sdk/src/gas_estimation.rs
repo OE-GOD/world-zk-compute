@@ -15,7 +15,7 @@
 //!
 //! | Constant | Value | Source |
 //! |---|---|---|
-//! | `LAYERS_PER_BATCH` | 8 | `DAGBatchVerifier.sol` |
+//! | `LAYERS_PER_BATCH` | 6 | `DAGBatchVerifier.sol` |
 //! | `GROUPS_PER_FINALIZE_BATCH` | 16 | `DAGBatchVerifier.sol` |
 //!
 //! # Gas profile (88-layer XGBoost circuit)
@@ -26,11 +26,11 @@
 //! | Phase | Gas per transaction | Notes |
 //! |---|---|---|
 //! | Start | 8,624,888 | transcript setup + proof decode + storage writes, NO compute |
-//! | Continue (x11) | 18,616,104 to 31,688,290 | proof decode + 8 layers + storage read/write |
+//! | Continue (x15) | 15,889,470 to 27,157,566 | proof decode + up to 6 layers + storage read/write |
 //! | Finalize (x3) | 14,705,157 to 27,699,118 | proof decode + eval groups + bindings reconstruction |
 //! | Cleanup | 1,804,043 | storage deletion |
 //!
-//! The largest continue step does not fit in a 30M block. Verifying the same proof
+//! Every step fits in a 30M block. Verifying the same proof
 //! in a single transaction is estimated at 198,259,338 gas (`eth_estimateGas`).
 //!
 //! # Example
@@ -42,10 +42,10 @@
 //!
 //! // 88 compute layers, 34 eval groups (XGBoost reference)
 //! let est = estimate_batch_session(88, 34);
-//! assert_eq!(est.num_continue_txs, 11);
+//! assert_eq!(est.num_continue_txs, 15);
 //! assert_eq!(est.num_finalize_txs, 3);
-//! assert_eq!(est.verification_txs(), 15); // 1 start + 11 continue + 3 finalize
-//! assert_eq!(est.total_txs(), 16); // ... + 1 cleanup
+//! assert_eq!(est.verification_txs(), 19); // 1 start + 15 continue + 3 finalize
+//! assert_eq!(est.total_txs(), 20); // ... + 1 cleanup
 //!
 //! // Cost at 30 gwei gas price
 //! let cost_eth = estimate_total_cost_eth(est.total_gas_upper, 30.0);
@@ -57,7 +57,7 @@
 // ---------------------------------------------------------------------------
 
 /// Number of compute layers processed per `continueDAGBatchVerify` transaction.
-pub const LAYERS_PER_BATCH: u64 = 8;
+pub const LAYERS_PER_BATCH: u64 = 6;
 
 /// Number of committed input eval groups processed per `finalizeDAGBatchVerify`
 /// transaction.
@@ -75,12 +75,12 @@ pub const START_GAS_UPPER: u64 = 8_624_888;
 /// Typical gas for the start transaction (measured).
 pub const START_GAS_TYPICAL: u64 = 8_624_888;
 
-/// Gas per `continueDAGBatchVerify` call -- smallest of the 11 measured steps.
-pub const CONTINUE_GAS_LOWER: u64 = 18_616_104;
-/// Gas per `continueDAGBatchVerify` call -- largest of the 11 measured steps.
-pub const CONTINUE_GAS_UPPER: u64 = 31_688_290;
-/// Typical gas for a continue transaction (average of the 11 measured steps).
-pub const CONTINUE_GAS_TYPICAL: u64 = 23_203_361;
+/// Gas per `continueDAGBatchVerify` call -- smallest of the 15 measured steps.
+pub const CONTINUE_GAS_LOWER: u64 = 15_889_470;
+/// Gas per `continueDAGBatchVerify` call -- largest of the 15 measured steps.
+pub const CONTINUE_GAS_UPPER: u64 = 27_157_566;
+/// Typical gas for a continue transaction (average of the 15 measured steps).
+pub const CONTINUE_GAS_TYPICAL: u64 = 19_622_618;
 
 /// Gas per `finalizeDAGBatchVerify` call -- smallest of the 3 measured steps.
 pub const FINALIZE_GAS_LOWER: u64 = 14_705_157;
@@ -155,8 +155,9 @@ impl BatchGasEstimate {
     /// by its number of transactions: the largest step's bound only when every step
     /// of the phase has the same bound, as in [`estimate_batch_session`].
     ///
-    /// Any session with a continue transaction is estimated not to fit:
-    /// [`CONTINUE_GAS_UPPER`] is above 30M.
+    /// With the measured constants every phase's per-transaction upper bound
+    /// ([`START_GAS_UPPER`], [`CONTINUE_GAS_UPPER`], [`FINALIZE_GAS_UPPER`],
+    /// [`CLEANUP_GAS`]) is below 30M, so [`estimate_batch_session`] estimates fit.
     pub fn fits_in_blocks(&self) -> bool {
         let largest = [
             self.start_gas.upper,
@@ -367,7 +368,7 @@ pub fn estimate_start_gas(num_layers: u32) -> u64 {
 ///
 /// ```rust
 /// use world_zk_sdk::gas_estimation::estimate_continue_gas;
-/// assert_eq!(estimate_continue_gas(0, 8), 31_688_290);
+/// assert_eq!(estimate_continue_gas(0, 6), 27_157_566);
 /// ```
 pub fn estimate_continue_gas(batch_idx: u32, layers_per_batch: u32) -> u64 {
     // Scale linearly between lower and upper based on how many layers are in
@@ -427,7 +428,7 @@ pub fn estimate_finalize_gas(groups_per_batch: u32) -> u64 {
 /// # Arguments
 ///
 /// * `num_layers` - Total number of compute layers in the DAG circuit.
-/// * `layers_per_batch` - Number of layers per continue batch (typically 8).
+/// * `layers_per_batch` - Number of layers per continue batch (typically 6).
 ///
 /// # Returns
 ///
@@ -443,8 +444,8 @@ pub fn estimate_finalize_gas(groups_per_batch: u32) -> u64 {
 ///
 /// ```rust
 /// use world_zk_sdk::gas_estimation::estimate_total_batches;
-/// let (cont, fin) = estimate_total_batches(88, 8);
-/// assert_eq!(cont, 11);
+/// let (cont, fin) = estimate_total_batches(88, 6);
+/// assert_eq!(cont, 15);
 /// assert!(fin >= 2);
 /// ```
 pub fn estimate_total_batches(num_layers: u32, layers_per_batch: u32) -> (u32, u32) {
@@ -496,7 +497,7 @@ use crate::fixture::ProofData;
 /// | Phase | Gas |
 /// |---|---|
 /// | Start | 8,624,888 |
-/// | Continue (per step) | 18,616,104 to 31,688,290 |
+/// | Continue (per step) | 15,889,470 to 27,157,566 |
 /// | Finalize (per step) | 14,705,157 to 27,699,118 |
 /// | Cleanup | 1,804,043 |
 #[derive(Debug, Clone)]
@@ -587,7 +588,7 @@ impl RpcBatchGasEstimate {
 /// | Phase | Gas |
 /// |---|---|
 /// | `startDAGBatchVerify` | 8,624,888 |
-/// | `continueDAGBatchVerify` (x11) | 18,616,104 to 31,688,290 each |
+/// | `continueDAGBatchVerify` (x15) | 15,889,470 to 27,157,566 each |
 /// | `finalizeDAGBatchVerify` (x3) | 14,705,157 to 27,699,118 each |
 /// | `cleanupDAGBatchSession` | 1,804,043 |
 ///
@@ -667,9 +668,9 @@ impl<'a> RpcGasEstimator<'a> {
     ///
     /// # Gas profile reference
     ///
-    /// Each continue step processes up to `LAYERS_PER_BATCH` (8) compute
-    /// layers. The steps of the phase1a fixture use 18,616,104 (simpler layers) to
-    /// 31,688,290 gas (complex oracle expressions), measured on Anvil.
+    /// Each continue step processes up to `LAYERS_PER_BATCH` (6) compute
+    /// layers. The steps of the phase1a fixture use 15,889,470 (simpler layers) to
+    /// 27,157,566 gas (complex oracle expressions), measured on Anvil.
     ///
     /// # Arguments
     ///
@@ -782,10 +783,10 @@ impl<'a> RpcGasEstimator<'a> {
     /// | Phase | Gas per transaction | Count |
     /// |---|---|---|
     /// | Start | 8,624,888 | 1 |
-    /// | Continue | 18,616,104 to 31,688,290 | 11 |
+    /// | Continue | 15,889,470 to 27,157,566 | 15 |
     /// | Finalize | 14,705,157 to 27,699,118 | 3 |
     /// | Cleanup | 1,804,043 | 1 |
-    /// | **Total** | **335,752,192** | **16 txs** |
+    /// | **Total** | **374,854,492** | **20 txs** |
     ///
     /// # Arguments
     ///
@@ -834,7 +835,7 @@ impl<'a> RpcGasEstimator<'a> {
             )
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         // Extract session ID from event log
@@ -878,7 +879,7 @@ impl<'a> RpcGasEstimator<'a> {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
         }
 
@@ -908,7 +909,7 @@ impl<'a> RpcGasEstimator<'a> {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
 
             finalize_count += 1;
@@ -934,7 +935,7 @@ impl<'a> RpcGasEstimator<'a> {
             .cleanupDAGBatchSession(session_id)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         // Sum totals
@@ -974,20 +975,20 @@ mod tests {
 
     #[test]
     fn test_continue_batches_88_layers() {
-        // 88 / 8 = 11 exactly
-        assert_eq!(compute_num_continue_batches(88), 11);
+        // 88 / 6 = 14.67 -> ceil = 15
+        assert_eq!(compute_num_continue_batches(88), 15);
     }
 
     #[test]
     fn test_continue_batches_non_divisible() {
-        // 90 / 8 = 11.25 -> ceil = 12
-        assert_eq!(compute_num_continue_batches(90), 12);
+        // 92 / 6 = 15.33 -> ceil = 16
+        assert_eq!(compute_num_continue_batches(92), 16);
     }
 
     #[test]
     fn test_continue_batches_exact_multiple() {
-        assert_eq!(compute_num_continue_batches(16), 2);
-        assert_eq!(compute_num_continue_batches(8), 1);
+        assert_eq!(compute_num_continue_batches(12), 2);
+        assert_eq!(compute_num_continue_batches(6), 1);
     }
 
     #[test]
@@ -1028,12 +1029,12 @@ mod tests {
         let est = xgboost_reference_estimate();
         assert_eq!(est.num_compute_layers, 88);
         assert_eq!(est.num_eval_groups, 34);
-        assert_eq!(est.num_continue_txs, 11);
+        assert_eq!(est.num_continue_txs, 15);
         assert_eq!(est.num_finalize_txs, 3);
-        // 1 start + 11 continue + 3 finalize + 1 cleanup = 16
-        assert_eq!(est.total_txs(), 16);
-        // verification txs = 15 (no cleanup)
-        assert_eq!(est.verification_txs(), 15);
+        // 1 start + 15 continue + 3 finalize + 1 cleanup = 20
+        assert_eq!(est.total_txs(), 20);
+        // verification txs = 19 (no cleanup)
+        assert_eq!(est.verification_txs(), 19);
     }
 
     #[test]
@@ -1049,8 +1050,8 @@ mod tests {
         assert_eq!(est.start_gas.upper, START_GAS_UPPER);
 
         // Verify continue gas = num_continue * per-batch gas
-        assert_eq!(est.continue_gas.lower, 11 * CONTINUE_GAS_LOWER);
-        assert_eq!(est.continue_gas.upper, 11 * CONTINUE_GAS_UPPER);
+        assert_eq!(est.continue_gas.lower, 15 * CONTINUE_GAS_LOWER);
+        assert_eq!(est.continue_gas.upper, 15 * CONTINUE_GAS_UPPER);
 
         // Verify finalize gas = num_finalize * per-finalize gas
         assert_eq!(est.finalize_gas.lower, 3 * FINALIZE_GAS_LOWER);
@@ -1059,11 +1060,11 @@ mod tests {
         // Total = start + continue + finalize + cleanup
         assert_eq!(
             est.total_gas_lower,
-            START_GAS_LOWER + 11 * CONTINUE_GAS_LOWER + 3 * FINALIZE_GAS_LOWER + CLEANUP_GAS
+            START_GAS_LOWER + 15 * CONTINUE_GAS_LOWER + 3 * FINALIZE_GAS_LOWER + CLEANUP_GAS
         );
         assert_eq!(
             est.total_gas_upper,
-            START_GAS_UPPER + 11 * CONTINUE_GAS_UPPER + 3 * FINALIZE_GAS_UPPER + CLEANUP_GAS
+            START_GAS_UPPER + 15 * CONTINUE_GAS_UPPER + 3 * FINALIZE_GAS_UPPER + CLEANUP_GAS
         );
     }
 
@@ -1118,9 +1119,9 @@ mod tests {
 
     #[test]
     fn test_fits_in_blocks() {
-        // The largest continue step is above 30M
-        assert!(!estimate_batch_session(88, 34).fits_in_blocks());
-        assert!(!estimate_batch_session(8, 16).fits_in_blocks());
+        // Every measured step is below 30M
+        assert!(estimate_batch_session(88, 34).fits_in_blocks());
+        assert!(estimate_batch_session(6, 16).fits_in_blocks());
         // Without continue steps the largest transaction is a finalize step
         assert!(estimate_batch_session(0, 34).fits_in_blocks());
     }
@@ -1136,7 +1137,7 @@ mod tests {
         };
         let fits = BatchGasEstimate {
             start_gas: range(below),
-            continue_gas: range(11 * below),
+            continue_gas: range(15 * below),
             finalize_gas: range(3 * below),
             cleanup_gas: below,
             ..estimate_batch_session(88, 34)
@@ -1148,7 +1149,7 @@ mod tests {
         {
             let est = BatchGasEstimate {
                 start_gas: range(below + start),
-                continue_gas: range(11 * (below + cont)),
+                continue_gas: range(15 * (below + cont)),
                 finalize_gas: range(3 * (below + fin)),
                 cleanup_gas: below + cleanup,
                 ..fits.clone()
@@ -1162,17 +1163,21 @@ mod tests {
         // Gas used on Anvil by the phase1a fixture's transactions
         let start = 8_624_888u64;
         let continues = [
-            20_711_293u64,
-            20_722_205,
-            20_147_275,
-            21_110_199,
-            20_763_304,
-            24_068_395,
-            31_375_657,
-            31_688_290,
-            22_024_855,
-            18_616_104,
-            24_009_391,
+            17_899_980u64,
+            17_102_822,
+            18_351_370,
+            17_333_820,
+            18_260_684,
+            18_037_888,
+            18_497_294,
+            20_642_418,
+            25_942_900,
+            26_163_572,
+            27_157_566,
+            15_889_470,
+            16_148_897,
+            18_318_601,
+            18_591_986,
         ];
         let finalizes = [27_699_118u64, 27_682_018, 14_705_157];
         let cleanup = 1_804_043u64;
@@ -1185,7 +1190,7 @@ mod tests {
         assert_eq!(CONTINUE_GAS_UPPER, *continues.iter().max().unwrap());
         assert_eq!(
             CONTINUE_GAS_TYPICAL,
-            continues.iter().sum::<u64>().div_ceil(11)
+            continues.iter().sum::<u64>().div_ceil(15)
         );
         assert_eq!(FINALIZE_GAS_LOWER, *finalizes.iter().min().unwrap());
         assert_eq!(FINALIZE_GAS_UPPER, *finalizes.iter().max().unwrap());
@@ -1201,13 +1206,13 @@ mod tests {
         assert_eq!(est.num_continue_txs, continues.len() as u64);
         assert_eq!(est.num_finalize_txs, finalizes.len() as u64);
         let total = start + continues.iter().sum::<u64>() + finalizes.iter().sum::<u64>() + cleanup;
-        assert_eq!(total, 335_752_192);
+        assert_eq!(total, 374_854_492);
         assert!(est.total_gas_lower <= total && total <= est.total_gas_upper);
 
         // The per-step estimates of full batches are the measured maxima
         assert_eq!(estimate_start_gas(88), start);
-        for batch_idx in 0..11 {
-            assert_eq!(estimate_continue_gas(batch_idx, 8), CONTINUE_GAS_UPPER);
+        for batch_idx in 0..15 {
+            assert_eq!(estimate_continue_gas(batch_idx, 6), CONTINUE_GAS_UPPER);
         }
         assert_eq!(estimate_finalize_gas(16), FINALIZE_GAS_UPPER);
     }
@@ -1226,7 +1231,7 @@ mod tests {
     #[test]
     fn test_constants_match_contract() {
         // These must stay in sync with DAGBatchVerifier.sol
-        assert_eq!(LAYERS_PER_BATCH, 8);
+        assert_eq!(LAYERS_PER_BATCH, 6);
         assert_eq!(GROUPS_PER_FINALIZE_BATCH, 16);
     }
 
@@ -1234,7 +1239,7 @@ mod tests {
     fn test_large_circuit_does_not_overflow() {
         // Stress test with a very large circuit
         let est = estimate_batch_session(10_000, 1_000);
-        assert_eq!(est.num_continue_txs, 1250);
+        assert_eq!(est.num_continue_txs, 1667); // ceil(10000/6)
         assert_eq!(est.num_finalize_txs, 63); // ceil(1000/16)
         assert!(est.total_gas_upper > 0);
         // Should not overflow u64 for reasonable circuit sizes
@@ -1248,7 +1253,7 @@ mod tests {
         // Our estimate should produce matching tx counts.
         let est = estimate_batch_session(88, 34);
         // verify_batch loop: for batch in 0..total_batches
-        assert_eq!(est.num_continue_txs, 11);
+        assert_eq!(est.num_continue_txs, 15);
         // finalize loop: repeats until finalized
         assert_eq!(est.num_finalize_txs, 3);
     }
@@ -1256,14 +1261,14 @@ mod tests {
     #[test]
     fn test_xgboost_typical_gas_in_expected_range() {
         let est = xgboost_reference_estimate();
-        // Total typical gas for 88-layer XGBoost is the measured 335,752,192 within
+        // Total typical gas for 88-layer XGBoost is the measured 374,854,492 within
         // the rounding of the per-step averages
-        assert!(est.total_gas_typical.abs_diff(335_752_192) <= 11 + 3);
+        assert!(est.total_gas_typical.abs_diff(374_854_492) <= 15 + 3);
     }
 
     #[test]
     fn test_cleanup_gas_included() {
-        let est = estimate_batch_session(8, 16);
+        let est = estimate_batch_session(6, 16);
         let expected_lower =
             START_GAS_LOWER + CONTINUE_GAS_LOWER + FINALIZE_GAS_LOWER + CLEANUP_GAS;
         assert_eq!(est.total_gas_lower, expected_lower);
@@ -1274,8 +1279,8 @@ mod tests {
         // Verify that per-continue-tx gas is within expected range
         const { assert!(CONTINUE_GAS_LOWER >= 10_000_000) };
         const { assert!(CONTINUE_GAS_LOWER < BLOCK_GAS_LIMIT) };
-        // The largest continue step does not fit in a 30M block
-        const { assert!(CONTINUE_GAS_UPPER > BLOCK_GAS_LIMIT) };
+        // The largest continue step fits in a 30M block
+        const { assert!(CONTINUE_GAS_UPPER < BLOCK_GAS_LIMIT) };
 
         // Verify that per-finalize-tx gas is within expected range
         const { assert!(FINALIZE_GAS_LOWER >= 5_000_000) };
@@ -1315,14 +1320,14 @@ mod tests {
 
     #[test]
     fn test_estimate_continue_gas_full_batch() {
-        let gas = estimate_continue_gas(0, 8);
+        let gas = estimate_continue_gas(0, 6);
         assert!(gas >= CONTINUE_GAS_LOWER);
         assert!(gas <= CONTINUE_GAS_UPPER);
     }
 
     #[test]
     fn test_estimate_continue_gas_partial_batch() {
-        let gas_full = estimate_continue_gas(0, 8);
+        let gas_full = estimate_continue_gas(0, 6);
         let gas_partial = estimate_continue_gas(0, 3);
         assert!(
             gas_partial < gas_full,
@@ -1332,8 +1337,8 @@ mod tests {
 
     #[test]
     fn test_estimate_continue_gas_later_batches_higher() {
-        let gas_early = estimate_continue_gas(0, 8);
-        let gas_late = estimate_continue_gas(8, 8);
+        let gas_early = estimate_continue_gas(0, 6);
+        let gas_late = estimate_continue_gas(8, 6);
         assert!(
             gas_late >= gas_early,
             "Later batches should cost at least as much"
@@ -1454,7 +1459,7 @@ mod tests {
             session.start_gas.lower
         );
 
-        let cont_first = estimate_continue_gas(0, 8);
+        let cont_first = estimate_continue_gas(0, 6);
         assert!(
             cont_first >= CONTINUE_GAS_LOWER,
             "Continue gas should be >= lower bound"

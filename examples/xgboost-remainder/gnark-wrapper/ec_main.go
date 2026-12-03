@@ -136,6 +136,8 @@ func decomposeECOps(ops []ECOp) ([]flatMulOp, []flatAddOp, error) {
 			if p.err == nil && !acc.Equal(&claimed) {
 				return nil, nil, fmt.Errorf("EC operation %d (msm): the claimed result is not the sum of its %d terms", opIdx, n)
 			}
+		default:
+			return nil, nil, fmt.Errorf("EC operation %d: unknown type %q", opIdx, op.Type)
 		}
 	}
 
@@ -145,8 +147,19 @@ func decomposeECOps(ops []ECOp) ([]flatMulOp, []flatAddOp, error) {
 	return muls, adds, nil
 }
 
-// parseECPoint converts a JSON point to gnark G1Point assignment.
+// parseECPoint converts a JSON point to gnark G1Point assignment. A missing
+// point is recorded as the parser's error and yields (0, 0).
 func parseECPoint(p *bigIntParser, pt *ECPointJSON) G1Point {
+	if pt == nil {
+		if p.err == nil {
+			p.err = fmt.Errorf("missing EC point")
+		}
+		zero := new(big.Int)
+		return G1Point{
+			X: emulated.ValueOf[emulated.BN254Fp](zero),
+			Y: emulated.ValueOf[emulated.BN254Fp](zero),
+		}
+	}
 	x := p.parse(pt.X)
 	y := p.parse(pt.Y)
 	return G1Point{

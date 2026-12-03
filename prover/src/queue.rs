@@ -383,4 +383,75 @@ mod tests {
         assert!(!queue.push(make_job(1, 0.1, 3600)));
         assert!(queue.pop().is_none());
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A job whose score total is `score`: a tip of `score` × 0.001 ETH,
+        /// far from expiry, no cache bonus or complexity penalty
+        fn job_with_score(id: u64, score: u64) -> QueuedJob {
+            let mut job = make_job(id, 0.0, 3600 * 24);
+            job.tip = U256::from(score) * U256::from(1_000_000_000_000_000u64);
+            job
+        }
+
+        proptest! {
+            /// A full queue holds the best jobs it was offered: a newcomer
+            /// replaces the lowest-scored queued job when it scores higher,
+            /// and is refused otherwise. The queue never holds more than its
+            /// capacity.
+            #[test]
+            fn prop_full_queue_keeps_the_best_jobs(
+                capacity in 1usize..6,
+                scores in prop::collection::vec(0u64..40, 1..30),
+            ) {
+                let mut queue = JobQueue::new(capacity, U256::ZERO);
+                let mut model: Vec<i64> = Vec::new();
+
+                for (id, score) in scores.iter().enumerate() {
+                    let job = job_with_score(id as u64, *score);
+                    prop_assert_eq!(job.score().total(), *score as i64);
+                    let accepted = queue.push(job);
+
+                    let score = *score as i64;
+                    let expected = if model.len() < capacity {
+                        model.push(score);
+                        true
+                    } else {
+                        let (worst_index, worst) = model
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .min_by_key(|(_, s)| *s)
+                            .unwrap();
+                        if score > worst {
+                            model[worst_index] = score;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    prop_assert_eq!(accepted, expected, "push of score {}", score);
+
+                    let mut held: Vec<i64> =
+                        queue.iter_jobs().map(|j| j.score().total()).collect();
+                    held.sort_unstable();
+                    let mut want = model.clone();
+                    want.sort_unstable();
+                    prop_assert!(held.len() <= capacity);
+                    prop_assert_eq!(held, want);
+                }
+
+                // Jobs come out best first
+                let mut popped = Vec::new();
+                while let Some(job) = queue.pop() {
+                    popped.push(job.score().total());
+                }
+                let mut want = model.clone();
+                want.sort_unstable_by(|a, b| b.cmp(a));
+                prop_assert_eq!(popped, want);
+            }
+        }
+    }
 }

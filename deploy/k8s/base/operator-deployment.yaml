@@ -62,6 +62,11 @@ spec:
               value: "0.0.0.0"
             - name: RUST_LOG_FORMAT
               value: "json"
+            # Crash-recovery state (last polled block, open challenges) on a
+            # volume, so it survives container restarts (not pod replacement;
+            # use a PVC for that). The default is ./operator-state.json.
+            - name: STATE_FILE
+              value: /app/state/operator-state.json
           resources:
             requests:
               memory: "128Mi"
@@ -88,10 +93,14 @@ spec:
           volumeMounts:
             - name: proof-storage
               mountPath: /app/proofs
+            - name: state
+              mountPath: /app/state
       volumes:
         - name: proof-storage
           emptyDir:
             sizeLimit: 1Gi
+        - name: state
+          emptyDir: {}
 ---
 # Service for Operator health/metrics endpoint
 apiVersion: v1

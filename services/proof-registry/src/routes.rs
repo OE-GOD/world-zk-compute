@@ -581,6 +581,12 @@ pub async fn register_webhook(
             Json(serde_json::json!({"error": "url is required"})),
         ));
     }
+    if let Err(reason) = state.webhooks.check_url(&req.url) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": reason})),
+        ));
+    }
     let id = state.webhooks.register(&req.url, req.events);
     Ok((
         StatusCode::CREATED,
@@ -1170,7 +1176,7 @@ mod tests {
 
         // Register.
         let register_req = serde_json::json!({
-            "url": "http://127.0.0.1:9/hook",
+            "url": "https://hooks.example.com/hook",
             "events": ["proof.verified"],
         });
         let req = Request::builder()
@@ -1192,7 +1198,7 @@ mod tests {
         let json = body_json(resp).await;
         assert_eq!(json["count"], 1);
         assert_eq!(json["webhooks"][0]["id"], webhook_id);
-        assert_eq!(json["webhooks"][0]["url"], "http://127.0.0.1:9/hook");
+        assert_eq!(json["webhooks"][0]["url"], "https://hooks.example.com/hook");
 
         // Delete, then delete again.
         for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
@@ -1208,5 +1214,321 @@ mod tests {
         let req = Request::get("/webhooks").body(Body::empty()).unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(body_json(resp).await["count"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_webhook_register_refuses_internal_urls() {
+        let state = make_test_state();
+        let app = crate::build_app_with_state(state);
+
+        for url in [
+            "http://127.0.0.1:9/hook",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://localhost:8080/",
+            "ftp://example.com/hook",
+        ] {
+            let body = serde_json::json!({ "url": url });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/webhooks")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&body).unwrap()))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        }
+
+        let req = Request::get("/webhooks").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(body_json(resp).await["count"], 0);
+    }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use chrono::{FixedOffset, NaiveDate, SecondsFormat, TimeZone};
+        use proptest::prelude::*;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use std::sync::OnceLock;
+
+        fn runtime() -> &'static tokio::runtime::Runtime {
+            static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+            RT.get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+            })
+        }
+
+        // ---- Search dates ----
+
+        /// How a bound is written in the query.
+        #[derive(Debug, Clone)]
+        enum Bound {
+            /// An instant, written in RFC 3339 with this offset (seconds east).
+            Instant(DateTime<Utc>, i32),
+            /// A plain YYYY-MM-DD date.
+            Day(NaiveDate),
+        }
+
+        impl Bound {
+            fn query_value(&self) -> String {
+                match self {
+                    Bound::Instant(t, offset) => {
+                        let tz = FixedOffset::east_opt(*offset).unwrap();
+                        let text = t
+                            .with_timezone(&tz)
+                            .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+                        text.replace('+', "%2B")
+                    }
+                    Bound::Day(d) => d.format("%Y-%m-%d").to_string(),
+                }
+            }
+        }
+
+        fn created_at() -> impl Strategy<Value = DateTime<Utc>> {
+            // 2000-01-01 .. 2100-01-01, at the precisions to_rfc3339() writes.
+            (946_684_800i64..4_102_444_800, 0u32..4, 0u32..1_000_000_000).prop_map(
+                |(secs, precision, nanos)| {
+                    let nanos = match precision {
+                        0 => 0,
+                        1 => nanos / 1_000_000 * 1_000_000,
+                        2 => nanos / 1_000 * 1_000,
+                        _ => nanos,
+                    };
+                    Utc.timestamp_opt(secs, nanos).unwrap()
+                },
+            )
+        }
+
+        /// A bound near `t`: an instant up to two days away (often within a
+        /// second), written with an offset, or a date up to two days away.
+        fn bound_near(t: DateTime<Utc>) -> impl Strategy<Value = Option<Bound>> {
+            let instant = (
+                prop_oneof![
+                    -172_800_000_000_000i64..172_800_000_000_000,
+                    -1_000_000_000i64..1_000_000_000,
+                    -2i64..=2,
+                ],
+                -12 * 60i32..=14 * 60,
+            )
+                .prop_map(move |(ns, offset_min)| {
+                    Bound::Instant(t + chrono::Duration::nanoseconds(ns), offset_min * 60)
+                });
+            let day = (-2i64..=2)
+                .prop_map(move |k| Bound::Day(t.date_naive() + chrono::Duration::days(k)));
+            prop_oneof![Just(None), instant.prop_map(Some), day.prop_map(Some)]
+        }
+
+        fn search_case() -> impl Strategy<Value = (DateTime<Utc>, Option<Bound>, Option<Bound>)> {
+            created_at().prop_flat_map(|t| (Just(t), bound_near(t), bound_near(t)))
+        }
+
+        fn after_from(t: DateTime<Utc>, from: &Option<Bound>) -> bool {
+            match from {
+                None => true,
+                Some(Bound::Instant(f, _)) => t >= *f,
+                Some(Bound::Day(d)) => t >= d.and_hms_opt(0, 0, 0).unwrap().and_utc(),
+            }
+        }
+
+        fn before_to(t: DateTime<Utc>, to: &Option<Bound>) -> bool {
+            match to {
+                None => true,
+                Some(Bound::Instant(u, _)) => t <= *u,
+                Some(Bound::Day(d)) => t.date_naive() <= *d,
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            /// GET /proofs finds a proof exactly when its creation time lies
+            /// in [from, to]: instants compare as times whatever their offset
+            /// and precision, a plain `from` date starts at midnight UTC and a
+            /// plain `to` date covers that whole day.
+            #[test]
+            fn prop_search_finds_a_proof_iff_it_lies_in_the_range(
+                (t, from, to) in search_case(),
+            ) {
+                let mut query = Vec::new();
+                if let Some(b) = &from {
+                    query.push(format!("from={}", b.query_value()));
+                }
+                if let Some(b) = &to {
+                    query.push(format!("to={}", b.query_value()));
+                }
+                let query = query.join("&");
+
+                let (state, tmp) = make_test_state_in_dir();
+                let app = crate::build_app_with_state(state);
+                let (status, json) = runtime().block_on(async {
+                    submit_bundle(&app, &make_test_bundle_json()).await;
+                    exec_sql(
+                        &tmp.path().join("test.db"),
+                        &format!("UPDATE proofs SET created_at = '{}';", t.to_rfc3339()),
+                    );
+                    search(&app, &query).await
+                });
+
+                let expected = after_from(t, &from) && before_to(t, &to);
+                prop_assert_eq!(status, StatusCode::OK, "{}: {}", query, json);
+                prop_assert_eq!(
+                    json["count"].as_u64(),
+                    Some(u64::from(expected)),
+                    "created_at {} query {}",
+                    t.to_rfc3339(),
+                    query
+                );
+            }
+        }
+
+        // ---- Webhook targets ----
+
+        /// IPv4 ranges a webhook must not reach: this network, private,
+        /// shared (CGNAT), loopback, link-local, IETF protocol assignments,
+        /// documentation, benchmarking, multicast, reserved and broadcast.
+        const BLOCKED_V4: &[(u32, u8)] = &[
+            (0x0000_0000, 8),
+            (0x0a00_0000, 8),
+            (0x6440_0000, 10),
+            (0x7f00_0000, 8),
+            (0xa9fe_0000, 16),
+            (0xac10_0000, 12),
+            (0xc000_0000, 24),
+            (0xc000_0200, 24),
+            (0xc0a8_0000, 16),
+            (0xc612_0000, 15),
+            (0xc633_6400, 24),
+            (0xcb00_7100, 24),
+            (0xe000_0000, 4),
+            (0xf000_0000, 4),
+        ];
+
+        /// IPv6 ranges blocked outright: multicast, link-local, site-local,
+        /// unique local.
+        const BLOCKED_V6: &[(u128, u8)] = &[
+            (0xff00 << 112, 8),
+            (0xfe80 << 112, 10),
+            (0xfec0 << 112, 10),
+            (0xfc00 << 112, 7),
+        ];
+
+        fn in_v4(ip: u32, (net, len): (u32, u8)) -> bool {
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            ip & mask == net
+        }
+
+        fn in_v6(ip: u128, (net, len): (u128, u8)) -> bool {
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            ip & mask == net
+        }
+
+        fn v4_blocked(ip: u32) -> bool {
+            BLOCKED_V4.iter().any(|&r| in_v4(ip, r))
+        }
+
+        /// Reference: an IPv6 address that carries an IPv4 address (mapped,
+        /// compatible, NAT64, 6to4) is blocked when that address is.
+        fn blocked(ip: IpAddr) -> bool {
+            let v6 = match ip {
+                IpAddr::V4(v4) => return v4_blocked(u32::from(v4)),
+                IpAddr::V6(v6) => u128::from(v6),
+            };
+            let low32 = v6 as u32;
+            if in_v6(v6, (0xffff << 32, 96))
+                || in_v6(v6, (0, 96))
+                || in_v6(v6, (0x0064_ff9b << 96, 96))
+            {
+                return v4_blocked(low32);
+            }
+            if in_v6(v6, (0x2002 << 112, 16)) && v4_blocked((v6 >> 80) as u32) {
+                return true;
+            }
+            BLOCKED_V6.iter().any(|&r| in_v6(v6, r))
+        }
+
+        fn v4_strategy() -> impl Strategy<Value = u32> {
+            prop_oneof![
+                any::<u32>(),
+                (prop::sample::select(BLOCKED_V4.to_vec()), any::<u32>())
+                    .prop_map(|((net, len), host)| net | (host & (u32::MAX >> len))),
+                // Just outside a blocked range.
+                (prop::sample::select(BLOCKED_V4.to_vec()), any::<bool>()).prop_map(
+                    |((net, len), above)| if above {
+                        net.wrapping_add(1u32.checked_shl(32 - u32::from(len)).unwrap_or(0))
+                    } else {
+                        net.wrapping_sub(1)
+                    }
+                ),
+            ]
+        }
+
+        fn ip_strategy() -> impl Strategy<Value = IpAddr> {
+            prop_oneof![
+                v4_strategy().prop_map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+                any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+                (prop::sample::select(BLOCKED_V6.to_vec()), any::<u128>()).prop_map(
+                    |((net, len), host)| IpAddr::V6(Ipv6Addr::from(
+                        net | (host & (u128::MAX >> len))
+                    ))
+                ),
+                (0u8..4, v4_strategy(), any::<u16>()).prop_map(|(form, v4, extra)| {
+                    let v4 = u128::from(v4);
+                    let v6 = match form {
+                        0 => (0xffff << 32) | v4,
+                        1 => v4,
+                        2 => (0x0064_ff9b << 96) | v4,
+                        _ => (0x2002 << 112) | (v4 << 80) | u128::from(extra),
+                    };
+                    IpAddr::V6(Ipv6Addr::from(v6))
+                }),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// POST /webhooks refuses a URL exactly when its host is a blocked
+            /// address (loopback, private, link-local, ..., also inside an
+            /// IPv6 form), and stores nothing then.
+            #[test]
+            fn prop_webhook_register_refuses_exactly_the_blocked_addresses(
+                ip in ip_strategy(),
+            ) {
+                let url = match ip {
+                    IpAddr::V4(v4) => format!("http://{v4}:8080/hook"),
+                    IpAddr::V6(v6) => format!("http://[{v6}]:8080/hook"),
+                };
+                let app = crate::build_app_with_state(make_test_state());
+                let (status, count) = runtime().block_on(async {
+                    let body = serde_json::json!({ "url": url });
+                    let req = Request::builder()
+                        .method("POST")
+                        .uri("/webhooks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                    let status = app.clone().oneshot(req).await.unwrap().status();
+                    let req = Request::get("/webhooks").body(Body::empty()).unwrap();
+                    let resp = app.oneshot(req).await.unwrap();
+                    (status, body_json(resp).await["count"].as_u64())
+                });
+                if blocked(ip) {
+                    prop_assert_eq!(status, StatusCode::BAD_REQUEST, "{}", url);
+                    prop_assert_eq!(count, Some(0));
+                } else {
+                    prop_assert_eq!(status, StatusCode::CREATED, "{}", url);
+                    prop_assert_eq!(count, Some(1));
+                }
+            }
+        }
     }
 }

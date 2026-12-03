@@ -702,4 +702,81 @@ mod tests {
             .unwrap();
         assert!(!log.is_healthy());
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// ceil(log2(n)) for n >= 1: the smallest d with 2^d >= n, computed
+        /// in 128 bits so that it cannot overflow. log2(0) is undefined; an
+        /// empty tree (n = 0) is given depth 0, like a one-leaf tree.
+        fn reference_depth(n: u64) -> usize {
+            if n == 0 {
+                return 0;
+            }
+            let mut d = 0;
+            while (1u128 << d) < u128::from(n) {
+                d += 1;
+            }
+            d
+        }
+
+        /// `f(n)`, or `None` if it does not return within 30 seconds. The
+        /// work takes microseconds; the limit only catches a loop that does
+        /// not end, and is generous so that a loaded machine cannot trip it.
+        fn within_time_limit<T: Send + 'static>(n: u64, f: fn(u64) -> T) -> Option<T> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f(n));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(30)).ok()
+        }
+
+        fn tree_size() -> impl Strategy<Value = u64> {
+            prop_oneof![
+                any::<u64>(),
+                (1u64 << 63)..=u64::MAX,
+                (0u32..64, -1i64..=1).prop_map(|(k, d)| (1u64 << k).wrapping_add_signed(d)),
+            ]
+        }
+
+        #[test]
+        fn test_tree_depth_of_empty_and_small_trees() {
+            for (n, depth) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 2), (5, 3)] {
+                assert_eq!(tree_depth(n), depth, "n={n}");
+            }
+            let h = [7u8; 32];
+            assert!(!verify_inclusion(&h, &h, 0, &[], 0));
+            assert!(verify_inclusion(&h, &h, 0, &[], 1));
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                // A failing case can take the full 30 s limit; keep shrinking short.
+                max_shrink_iters: 8,
+                ..ProptestConfig::default()
+            })]
+
+            /// For every tree size a request can name, the depth is
+            /// ceil(log2(size)) (0 for size 0, where log2 is undefined) and
+            /// comes back in bounded time, and an empty proof is valid only
+            /// for a tree of one leaf. Sizes 0 and 1 are always among the
+            /// cases (2^0 - 1 and 2^0 in `tree_size`), and also checked
+            /// below on their own.
+            #[test]
+            fn prop_tree_depth_is_ceil_log2_for_every_u64(n in tree_size()) {
+                let depth = within_time_limit(n, tree_depth);
+                prop_assert_eq!(depth, Some(reference_depth(n)), "n={}", n);
+
+                let valid = within_time_limit(n, |n| {
+                    let h = [7u8; 32];
+                    verify_inclusion(&h, &h, 0, &[], n)
+                });
+                prop_assert_eq!(valid, Some(n == 1), "n={}", n);
+            }
+        }
+    }
 }

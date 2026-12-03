@@ -436,7 +436,7 @@ else
 fi
 echo ""
 echo "  --- Measured reference ---"
-echo "  vs Solidity direct:          ~198M gas in 1 tx, or ~336M gas in 16 batch txs"
+echo "  vs Solidity direct:          ~198M gas in 1 tx, or ~336M gas over 16 batch txs with the earlier 8-layer batches"
 echo ""
 
 # StylusHybridE2E.s.sol checks the single-proof hybrid path, not the chunked one,

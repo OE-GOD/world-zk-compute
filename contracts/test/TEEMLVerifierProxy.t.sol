@@ -55,6 +55,12 @@ contract TEEMLVerifierProxyTest is Test, DeployTEEMLVerifierHelper {
         verifier.proxiableUUID();
     }
 
+    /// @notice The bare implementation cannot be initialized; only the proxy can.
+    function test_implementationCannotBeInitializedDirectly() public {
+        vm.expectRevert(UUPSUpgradeable.AlreadyInitialized.selector);
+        implementation.initialize(address(0xBEEF), remainderAddr);
+    }
+
     function test_initialize_cannot_be_called_twice() public {
         vm.expectRevert();
         verifier.initialize(user, remainderAddr);

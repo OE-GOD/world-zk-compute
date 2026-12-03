@@ -10,7 +10,7 @@ import "../src/tee/TEEMLVerifier.sol";
 /// @title StylusSepoliaDeploy
 /// @notice Deploy RemainderVerifier, register DAG circuit, and set Stylus verifier
 ///         on Arbitrum Sepolia. Optionally configure hybrid Stylus+Groth16 path.
-///         Does NOT broadcast verification (>200M gas exceeds limits for full path).
+///         Does NOT broadcast verification (>190M gas exceeds limits for full path).
 /// @dev Usage:
 ///   DEPLOYER_KEY=0x... STYLUS_VERIFIER=0x... \
 ///     forge script script/StylusSepoliaDeploy.s.sol:StylusSepoliaDeploy \
@@ -87,9 +87,9 @@ contract StylusSepoliaDeploy is Script {
 
         vm.stopBroadcast();
 
-        // NOTE: Verification is NOT broadcast here because full path uses ~200M+ gas,
+        // NOTE: Verification is NOT broadcast here because full path uses about 198M gas,
         // exceeding Arbitrum Sepolia's block gas limit (~32M).
-        // Hybrid path (~3-6M gas) fits within the block limit.
+        // Hybrid path (~3-6M gas, estimate, not measured) fits within the block limit.
         // Use `cast call` to simulate verification off-chain instead.
 
         console.log("");
@@ -106,12 +106,16 @@ contract StylusSepoliaDeploy is Script {
     function _logVerificationModes(address ecGroth16Verifier, bool useHybrid) private pure {
         console.log("");
         console.log("=== Verification Modes ===");
-        console.log("  1. Solidity (direct GKR):    ~254M gas (15 txs via batch verifier)");
-        console.log("  2. Stylus WASM (full):       ~207M gas (1 tx, exceeds 30M block limit)");
+        console.log("  1. Solidity (direct GKR):    ~198M gas in one tx, or 19 txs via batch verifier");
+        console.log("  2. Stylus WASM (full):       ~207M gas (estimate, not measured; 1 tx, exceeds 30M block limit)");
         if (ecGroth16Verifier != address(0) && useHybrid) {
-            console.log("  3. Hybrid Stylus+Groth16:    ~3-6M gas (1 tx, within 30M limit) [ACTIVE]");
+            console.log(
+                "  3. Hybrid Stylus+Groth16:    ~3-6M gas (estimate, not measured; 1 tx, within 30M limit) [ACTIVE]"
+            );
         } else if (ecGroth16Verifier != address(0)) {
-            console.log("  3. Hybrid Stylus+Groth16:    ~3-6M gas (configured, USE_HYBRID=true to activate)");
+            console.log(
+                "  3. Hybrid Stylus+Groth16:    ~3-6M gas (estimate, not measured; configured, USE_HYBRID=true to activate)"
+            );
         } else {
             console.log("  3. Hybrid Stylus+Groth16:    not configured (set EC_GROTH16_VERIFIER)");
         }

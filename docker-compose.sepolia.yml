@@ -12,7 +12,7 @@
 #
 # Required env vars (in .env.sepolia):
 #   ALCHEMY_SEPOLIA_RPC_URL, ENCLAVE_PRIVATE_KEY, OPERATOR_PRIVATE_KEY,
-#   TEE_VERIFIER_ADDRESS, EXECUTION_ENGINE_ADDRESS, PROGRAM_REGISTRY_ADDRESS
+#   TEE_VERIFIER_ADDRESS
 # ===============================================================================
 
 services:
@@ -27,6 +27,8 @@ services:
       PORT: "8080"
       ENCLAVE_PRIVATE_KEY: "${ENCLAVE_PRIVATE_KEY:?Set ENCLAVE_PRIVATE_KEY in .env.sepolia}"
       CHAIN_ID: "11155111"
+      # Optional: the enclave refuses a model whose SHA-256 differs (empty = no check)
+      EXPECTED_MODEL_HASH: "${EXPECTED_MODEL_HASH:-}"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080/health || exit 1"]
       interval: 5s
@@ -115,13 +117,6 @@ services:
       METRICS_BIND_ADDR: "0.0.0.0"
       # Contract addresses (from deployment)
       TEE_VERIFIER_ADDRESS: "${TEE_VERIFIER_ADDRESS:?Set TEE_VERIFIER_ADDRESS in .env.sepolia}"
-      EXECUTION_ENGINE_ADDRESS: "${EXECUTION_ENGINE_ADDRESS:?Set EXECUTION_ENGINE_ADDRESS in .env.sepolia}"
-      PROGRAM_REGISTRY_ADDRESS: "${PROGRAM_REGISTRY_ADDRESS:?Set PROGRAM_REGISTRY_ADDRESS in .env.sepolia}"
-      # Chain config
-      CHAIN_ID: "11155111"
-      # Operator config
-      OPERATOR_POLL_INTERVAL: "${OPERATOR_POLL_INTERVAL:-12}"
-      OPERATOR_AUTO_DISPUTE: "${OPERATOR_AUTO_DISPUTE:-false}"
       RUST_LOG: "info"
       RUST_LOG_FORMAT: "json"
     healthcheck:

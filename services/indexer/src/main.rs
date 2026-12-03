@@ -39,6 +39,19 @@ pub struct Config {
     pub trusted_proxies: rate_limit::TrustedProxyConfig,
 }
 
+/// Parse `RATE_LIMIT_PER_IP` (default 100). Zero is refused: it would make
+/// the limiter reject every request.
+fn parse_rate_limit_per_ip(raw: Option<&str>) -> anyhow::Result<u32> {
+    let value: u32 = raw
+        .unwrap_or("100")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid RATE_LIMIT_PER_IP"))?;
+    if value == 0 {
+        anyhow::bail!("RATE_LIMIT_PER_IP must be at least 1 (0 would reject every request)");
+    }
+    Ok(value)
+}
+
 impl Config {
     /// Validate the loaded configuration. Warns if critical env vars are using
     /// defaults (which are unsuitable for production). Returns an error if any
@@ -101,10 +114,8 @@ impl Config {
             .unwrap_or_else(|_| "12".to_string())
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid POLL_INTERVAL_SECS"))?;
-        let rate_limit_per_ip: u32 = std::env::var("RATE_LIMIT_PER_IP")
-            .unwrap_or_else(|_| "100".to_string())
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid RATE_LIMIT_PER_IP"))?;
+        let rate_limit_per_ip =
+            parse_rate_limit_per_ip(std::env::var("RATE_LIMIT_PER_IP").ok().as_deref())?;
         let trusted_proxies = std::env::var("TRUSTED_PROXIES")
             .ok()
             .map(|s| rate_limit::TrustedProxyConfig::from_env_str(&s))
@@ -851,7 +862,8 @@ variables:
   PORT                       Port to listen on (default 8081)
   DB_TYPE                    sqlite or postgres (default sqlite)
   DB_PATH                    SQLite database file (default ./indexer.db)
-  DATABASE_URL               Postgres URL, required when DB_TYPE=postgres
+  DATABASE_URL               Postgres URL, required when DB_TYPE=postgres;
+                             add ?sslmode=require (or verify-full) for TLS
   DB_MAX_CONNECTIONS, DB_MIN_CONNECTIONS, DB_ACQUIRE_TIMEOUT_SECS,
   DB_MAX_LIFETIME_SECS, DB_IDLE_TIMEOUT_SECS
                              Postgres connection pool
@@ -1160,6 +1172,15 @@ mod tests {
         topic_result_finalized, topic_result_submitted,
     };
     use tower::ServiceExt;
+
+    #[test]
+    fn test_parse_rate_limit_per_ip_rejects_zero() {
+        assert_eq!(parse_rate_limit_per_ip(None).unwrap(), 100);
+        assert_eq!(parse_rate_limit_per_ip(Some("1")).unwrap(), 1);
+        assert!(parse_rate_limit_per_ip(Some("abc")).is_err());
+        let err = parse_rate_limit_per_ip(Some("0")).unwrap_err();
+        assert!(err.to_string().contains("at least 1"), "{err}");
+    }
 
     fn test_storage() -> Arc<dyn Storage> {
         Arc::new(SqliteStorage::open_in_memory().unwrap())
@@ -2021,5 +2042,172 @@ mod tests {
         assert_eq!(failures, u32::MAX); // saturates, does not wrap
                                         // Even at u32::MAX, multiplier is capped at 60
         assert_eq!(backoff_multiplier(failures), 60);
+    }
+
+    #[test]
+    fn test_rate_limit_per_ip_known_answers() {
+        for (raw, expected) in [
+            (None, Some(100)),
+            (Some("1"), Some(1)),
+            (Some("100"), Some(100)),
+            (Some("007"), Some(7)),
+            (Some("+5"), Some(5)),
+            (Some("4294967295"), Some(u32::MAX)),
+            (Some("0"), None),
+            (Some("000"), None),
+            (Some("-1"), None),
+            (Some("4294967296"), None),
+            (Some(""), None),
+            (Some(" 5"), None),
+            (Some("5 "), None),
+            (Some("5.0"), None),
+            (Some("1e3"), None),
+            (Some("0x10"), None),
+            (Some("ten"), None),
+        ] {
+            assert_eq!(parse_rate_limit_per_ip(raw).ok(), expected, "{raw:?}");
+        }
+    }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// RATE_LIMIT_PER_IP is accepted exactly when it is a whole
+            /// number from 1 to 4294967295 (u32::MAX), written as decimal
+            /// digits (leading zeros allowed) with at most a leading '+'.
+            /// The value is built from parts (sign, digits, stray text
+            /// before or after) and the answer is known from the parts: the
+            /// digits are summed up in u128, not parsed.
+            #[test]
+            fn prop_rate_limit_per_ip_is_a_positive_u32(
+                sign in prop_oneof![8 => Just(""), 1 => Just("+"), 1 => Just("-")],
+                digits in prop_oneof![
+                    2 => "[0-9]{1,12}",
+                    4 => "0{0,3}[1-9][0-9]{0,9}",
+                    2 => "0{1,4}",
+                    1 => Just("4294967295".to_string()),
+                    1 => Just("4294967296".to_string()),
+                    1 => Just(String::new()),
+                ],
+                before in prop_oneof![9 => Just(""), 1 => prop::sample::select(vec![" ", "x", "\t"])],
+                after in prop_oneof![9 => Just(""), 1 => prop::sample::select(vec![" ", ".0", "k", "\n"])],
+            ) {
+                let raw = format!("{before}{sign}{digits}{after}");
+                let value = digits
+                    .bytes()
+                    .fold(0u128, |v, d| v * 10 + u128::from(d - b'0'));
+                let well_formed = before.is_empty()
+                    && after.is_empty()
+                    && sign != "-"
+                    && !digits.is_empty();
+                let expected = (well_formed && (1..=4_294_967_295).contains(&value))
+                    .then_some(value as u32);
+                prop_assert_eq!(parse_rate_limit_per_ip(Some(&raw)).ok(), expected, "{:?}", raw);
+            }
+
+            /// The command line is accepted only when every argument is
+            /// --help, -h, --version or -V; then the first one decides.
+            #[test]
+            fn prop_only_known_arguments_are_accepted(
+                args in prop::collection::vec(
+                    prop_oneof![
+                        prop::sample::select(vec!["--help", "-h", "--version", "-V"])
+                            .prop_map(str::to_string),
+                        "[ -~]{0,10}",
+                    ],
+                    0..4,
+                ),
+            ) {
+                let known = |a: &str| matches!(a, "--help" | "-h" | "--version" | "-V");
+                let parsed = parse_args(args.iter().map(std::ffi::OsString::from));
+                match args.iter().find(|a| !known(a)) {
+                    Some(unknown) => {
+                        let err = parsed.err();
+                        prop_assert_eq!(err.as_deref(), Some(unknown.as_str()));
+                    }
+                    None => {
+                        let got = match parsed {
+                            Ok(Command::Serve) => "serve",
+                            Ok(Command::Help) => "help",
+                            Ok(Command::Version) => "version",
+                            Err(e) => panic!("{args:?} refused: {e}"),
+                        };
+                        let expected = match args.first().map(String::as_str) {
+                            None => "serve",
+                            Some("--help" | "-h") => "help",
+                            Some(_) => "version",
+                        };
+                        prop_assert_eq!(got, expected, "{:?}", args);
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// Whatever event fails to be written, and in whichever block,
+            /// polling until a poll succeeds writes every event: an event
+            /// that failed once is not skipped, and the cursor ends past the
+            /// latest block.
+            #[test]
+            fn prop_polling_until_success_writes_every_event(
+                blocks in prop::collection::vec(prop::option::weighted(0.9, 0u64..12), 1..10),
+                fail_at in any::<prop::sample::Index>(),
+                start in 0u64..3,
+            ) {
+                let mut blocks = blocks;
+                // Logs come back in block order; those without a block last.
+                blocks.sort_by_key(|b| b.unwrap_or(u64::MAX));
+                let latest = 12;
+                let n = blocks.len();
+                let failing = fail_at.index(n);
+                let storage = FailingStorage::new(rid(failing as u8 + 1));
+                storage.set_last_indexed_block(start).unwrap();
+                let broadcaster = test_broadcaster();
+
+                let (first, polls) = runtime().block_on(async {
+                    let logs = blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| submitted_log(i as u8 + 1, *b))
+                        .collect();
+                    let url = spawn_rpc(latest, logs).await;
+                    let first = poll_and_index(&url, Address::ZERO, &storage, &broadcaster).await;
+                    storage.failing.store(false, Ordering::SeqCst);
+                    let mut polls = 0;
+                    while poll_and_index(&url, Address::ZERO, &storage, &broadcaster)
+                        .await
+                        .is_err()
+                    {
+                        polls += 1;
+                        assert!(polls < 5, "polls keep failing");
+                    }
+                    (first, polls)
+                });
+
+                // The failing event is at or after the cursor, so the first
+                // poll saw it and failed.
+                let fails_first = blocks[failing].is_none_or(|b| b >= start);
+                prop_assert_eq!(first.is_err(), fails_first);
+                prop_assert_eq!(polls, 0);
+                let expected = blocks.iter().filter(|b| b.is_none_or(|b| b >= start)).count();
+                prop_assert_eq!(storage.get_total_results() as usize, expected, "{:?}", blocks);
+                prop_assert_eq!(storage.get_last_indexed_block(), latest + 1);
+            }
+        }
     }
 }

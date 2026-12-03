@@ -809,7 +809,7 @@
         "legend": { "displayMode": "list", "placement": "bottom", "calcs": ["lastNotNull"] }
       },
       "title": "Gas Cost Indicator by Path (Rate)",
-      "description": "Per-minute rate of disputes resolved by each verification path. Stylus disputes cost ~3-6M gas each; Solidity disputes cost ~200-250M gas each. Use these rates to estimate gas costs.",
+      "description": "Per-minute rate of disputes resolved by each verification path. Stylus disputes cost ~3-6M gas each (estimate, not measured); Solidity disputes cost about 200M gas each (verification alone measured at about 198M). Use these rates to estimate gas costs.",
       "type": "timeseries",
       "targets": [
         {

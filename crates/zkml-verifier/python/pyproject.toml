@@ -1,21 +1,20 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "zkml-verifier"
 version = "0.1.0"
-description = "Zero-knowledge proof verifier for ML inference (GKR+Hyrax on BN254)"
+description = "Proof verifier for ML inference (GKR+Hyrax on BN254)"
 license = "Apache-2.0"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 readme = "README.md"
-keywords = ["zkml", "zero-knowledge", "gkr", "hyrax", "verifier", "machine-learning"]
+keywords = ["zkml", "gkr", "hyrax", "verifier", "machine-learning"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Financial and Insurance Industry",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

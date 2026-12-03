@@ -42,6 +42,11 @@ struct Args {
     #[arg(long, env = "STORAGE_DIR")]
     storage_dir: Option<String>,
 
+    /// Most bytes of inputs the in-memory store holds (ignored with a storage
+    /// directory); uploads beyond it are answered 507
+    #[arg(long, env = "MAX_MEMORY_BYTES", default_value_t = store::DEFAULT_MEMORY_LIMIT)]
+    max_memory_bytes: usize,
+
     /// Skip on-chain verification (for testing only!)
     #[arg(long, env = "SKIP_CHAIN_VERIFICATION")]
     skip_chain_verification: bool,
@@ -68,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => {
             info!("Using in-memory storage (data lost on restart)");
-            store::InputStore::new()
+            store::InputStore::new().with_memory_limit(args.max_memory_bytes)
         }
     };
 

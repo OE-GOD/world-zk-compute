@@ -13,7 +13,6 @@ operator:
   replicaCount: 1
   env:
     RUST_LOG_FORMAT: "json"
-    OPERATOR_AUTO_DISPUTE: "false"
     MAX_PROOF_RETRIES: "3"
 
 indexer:

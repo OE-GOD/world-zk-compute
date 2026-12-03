@@ -7,7 +7,7 @@ metadata:
     {{- include "worldzk.labels" . | nindent 4 }}
     app.kubernetes.io/component: balance-check
 spec:
-  schedule: "0 * * * *"
+  schedule: {{ .Values.balanceCheck.schedule | default "0 * * * *" | quote }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
@@ -35,13 +35,11 @@ spec:
                   set -e
 
                   RPC_URL="${RPC_URL}"
-                  THRESHOLD="${BALANCE_THRESHOLD:-0.01}"
-                  # Convert threshold from ETH to wei (multiply by 1e18)
-                  # cast to-wei handles decimal ETH values
-                  MIN_WEI=$(cast to-wei "$THRESHOLD" 2>/dev/null || echo "10000000000000000")
+                  MIN_WEI="${BALANCE_MIN_WEI:-10000000000000000}"
+                  THRESHOLD=$(cast from-wei "$MIN_WEI" 2>/dev/null || echo "?")
 
                   echo "Balance check started"
-                  echo "  RPC:       $RPC_URL"
+                  # Do not print RPC_URL: provider URLs often embed an API key.
                   echo "  Threshold: $THRESHOLD ETH ($MIN_WEI wei)"
                   echo ""
 
@@ -81,8 +79,8 @@ spec:
               env:
                 - name: RPC_URL
                   value: {{ required "global.rpcUrl is required" .Values.global.rpcUrl | quote }}
-                - name: BALANCE_THRESHOLD
-                  value: {{ .Values.balanceCheck.threshold | default "0.01" | quote }}
+                - name: BALANCE_MIN_WEI
+                  value: {{ .Values.balanceCheck.minBalanceWei | default "10000000000000000" | quote }}
                 - name: OPERATOR_ADDRESS
                   valueFrom:
                     secretKeyRef:

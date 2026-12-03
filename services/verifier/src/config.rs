@@ -280,4 +280,158 @@ mod tests {
         assert!(!config.admin_enabled());
         assert!(!config.tenant_persistence_enabled());
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Most each numeric setting holds, written out.
+        fn max_of(name: &str) -> u128 {
+            match name {
+                "RATE_LIMIT_RPM" => 4_294_967_295,
+                "PORT" => 65_535,
+                _ => 18_446_744_073_709_551_615,
+            }
+        }
+
+        fn default_of(name: &str) -> u64 {
+            match name {
+                "RATE_LIMIT_RPM" => 100,
+                "PORT" => 3000,
+                _ => 0,
+            }
+        }
+
+        fn read(c: &ServiceConfig, name: &str) -> u64 {
+            match name {
+                "RATE_LIMIT_RPM" => u64::from(c.rate_limit_rpm),
+                "PORT" => u64::from(c.port),
+                _ => c.circuit_ttl_secs,
+            }
+        }
+
+        #[test]
+        fn test_numeric_settings_known_answers() {
+            for (name, raw, expected) in [
+                ("PORT", "", Some(3000)),
+                ("PORT", "8080", Some(8080)),
+                ("PORT", "0", Some(0)),
+                ("PORT", "65535", Some(65535)),
+                ("PORT", "65536", None),
+                ("PORT", "080", Some(80)),
+                ("PORT", "+80", Some(80)),
+                ("PORT", "-1", None),
+                ("PORT", " 80", None),
+                ("PORT", "80 ", None),
+                ("RATE_LIMIT_RPM", "", Some(100)),
+                ("RATE_LIMIT_RPM", "4294967295", Some(4_294_967_295)),
+                ("RATE_LIMIT_RPM", "4294967296", None),
+                ("RATE_LIMIT_RPM", "1.5", None),
+                ("RATE_LIMIT_RPM", "1e3", None),
+                ("CIRCUIT_TTL_SECS", "", Some(0)),
+                ("CIRCUIT_TTL_SECS", "60", Some(60)),
+                ("CIRCUIT_TTL_SECS", "60s", None),
+                ("CIRCUIT_TTL_SECS", "18446744073709551615", Some(u64::MAX)),
+                ("CIRCUIT_TTL_SECS", "18446744073709551616", None),
+                ("CIRCUIT_TTL_SECS", "abc", None),
+            ] {
+                let got = with_var(name, raw).ok().map(|c| read(&c, name));
+                assert_eq!(got, expected, "{name}={raw:?}");
+            }
+        }
+
+        #[test]
+        fn test_api_keys_known_answers() {
+            for (raw, expected) in [
+                ("", Some(vec![])),
+                ("a", Some(vec!["a"])),
+                ("a,b", Some(vec!["a", "b"])),
+                (" a , b ", Some(vec!["a", "b"])),
+                ("a,,b,", Some(vec!["a", "b"])),
+                ("a b", Some(vec!["a b"])),
+                (" ", None),
+                (",", None),
+                (" , ,", None),
+            ] {
+                let got = with_var("VERIFIER_API_KEYS", raw).ok().map(|c| c.api_keys);
+                let expected: Option<Vec<String>> =
+                    expected.map(|v| v.into_iter().map(String::from).collect());
+                assert_eq!(got, expected, "{raw:?}");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// A numeric setting is used when it is decimal digits (at most
+            /// a leading '+') whose value fits its type, keeps its default
+            /// when empty, and stops start-up otherwise: it never silently
+            /// falls back to the default. The value is built from parts and
+            /// the answer is known from them (the digits are summed up in
+            /// u128, not parsed).
+            #[test]
+            fn prop_numeric_settings_are_used_or_refused(
+                name in prop::sample::select(vec!["RATE_LIMIT_RPM", "PORT", "CIRCUIT_TTL_SECS"]),
+                sign in prop_oneof![8 => Just(""), 1 => Just("+"), 1 => Just("-")],
+                digits in prop_oneof![
+                    3 => "[0-9]{1,5}",
+                    2 => "[0-9]{6,22}",
+                    1 => prop::sample::select(vec![
+                        "65535", "65536", "4294967295", "4294967296",
+                        "18446744073709551615", "18446744073709551616",
+                    ]).prop_map(String::from),
+                    1 => Just(String::new()),
+                ],
+                before in prop_oneof![9 => Just(""), 1 => prop::sample::select(vec![" ", "x", "\t"])],
+                after in prop_oneof![9 => Just(""), 1 => prop::sample::select(vec![" ", "s", "ms", ".5", "\n"])],
+            ) {
+                let raw = format!("{before}{sign}{digits}{after}");
+                let value = digits
+                    .bytes()
+                    .fold(0u128, |v, d| v * 10 + u128::from(d - b'0'));
+                let expected = if raw.is_empty() {
+                    Some(default_of(name))
+                } else {
+                    let well_formed = before.is_empty()
+                        && after.is_empty()
+                        && sign != "-"
+                        && !digits.is_empty();
+                    (well_formed && value <= max_of(name)).then_some(value as u64)
+                };
+                let result = with_var(name, raw.as_str());
+                let got = result.as_ref().ok().map(|c| read(c, name));
+                prop_assert_eq!(got, expected, "{}={:?}: {:?}", name, raw, result.err());
+            }
+
+            /// VERIFIER_API_KEYS built from entries, each a key or nothing
+            /// with spaces around it, joined with commas, gives exactly the
+            /// keys in order; a non-empty value with no key stops start-up.
+            #[test]
+            fn prop_api_keys_are_the_trimmed_entries(
+                entries in prop::collection::vec(
+                    (
+                        prop::option::of("[a-z]{1,4}( [a-z]{1,4})?"),
+                        " {0,2}",
+                        " {0,2}",
+                    ),
+                    1..5,
+                ),
+            ) {
+                let raw = entries
+                    .iter()
+                    .map(|(key, l, r)| format!("{l}{}{r}", key.as_deref().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let keys: Vec<String> = entries.iter().filter_map(|(k, _, _)| k.clone()).collect();
+                let result = with_var("VERIFIER_API_KEYS", raw.as_str());
+                if keys.is_empty() && !raw.is_empty() {
+                    prop_assert!(result.is_err(), "{:?} accepted", raw);
+                } else {
+                    prop_assert_eq!(result.unwrap().api_keys, keys, "{:?}", raw);
+                }
+            }
+        }
+    }
 }

@@ -7,3 +7,6 @@ edition = "2021"
 tee-events = { path = "../events" }
 alloy = { workspace = true }
 anyhow.workspace = true
+
+[dev-dependencies]
+proptest = "1.10"

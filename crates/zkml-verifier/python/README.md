@@ -1,6 +1,6 @@
 # zkml-verifier
 
-Python wrapper for the ZKML proof verifier. Verifies GKR+Hyrax zero-knowledge proofs for ML inference on BN254.
+Python wrapper for the ZKML proof verifier. Verifies GKR+Hyrax proofs for ML inference on BN254.
 
 ## Installation
 

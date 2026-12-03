@@ -77,7 +77,7 @@ impl DAGVerifier {
             .registerDAGCircuit(circuit_hash, desc_data.into(), name.to_string(), gens_hash)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -97,7 +97,7 @@ impl DAGVerifier {
             .setDAGStylusVerifier(circuit_hash, stylus_address)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -118,7 +118,7 @@ impl DAGVerifier {
             .setDAGCircuitGroth16Verifier(circuit_hash, verifier_address, U256::from(input_count))
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -196,7 +196,7 @@ impl DAGVerifier {
             )
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         // Extract session ID from event log
@@ -231,7 +231,7 @@ impl DAGVerifier {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
 
             on_progress(BatchProgress::Computing {
@@ -252,7 +252,7 @@ impl DAGVerifier {
                 )
                 .send()
                 .await?
-                .get_successful_receipt()
+                .get_successful_receipt(self.client.receipt_timeout())
                 .await?;
 
             finalize_step += 1;
@@ -277,7 +277,7 @@ impl DAGVerifier {
             .cleanupDAGBatchSession(session_id)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         on_progress(BatchProgress::Complete);

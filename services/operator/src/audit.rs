@@ -191,6 +191,9 @@ mod tests {
 
         let subscriber = tracing_subscriber::registry().with(layer);
         let _guard = tracing::subscriber::set_default(subscriber);
+        // Another test may have run these callsites with no subscriber, which
+        // caches their interest as "never"; recompute it for this subscriber.
+        tracing::callsite::rebuild_interest_cache();
 
         log_enclave_registered("0xaddr", "0xhash", "0xtx", "0xop");
         log_challenge_detected("0xresult", "0xchallenger", 100);

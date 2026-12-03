@@ -327,6 +327,56 @@ async fn tee_lifecycle_through_sdk_clients() {
     }
 }
 
+/// A revert of the TEE verifier decodes as a named error through the SDK's
+/// binding (`abi_matches_artifacts.rs` checks that every error is declared).
+#[serial]
+#[tokio::test]
+async fn tee_revert_decodes_as_named_error() {
+    use world_zk_sdk::abi::TEEMLVerifier::TEEMLVerifierErrors;
+
+    let chain = Chain::spawn(Anvil::new());
+    let tee_address = chain.deploy_tee_verifier(Address::repeat_byte(0xDD)).await;
+    let admin = TEEVerifier::new(chain.client(ADMIN_KEY, tee_address));
+
+    // Revoking a key that was never registered reverts with NotRegistered
+    let err = admin
+        .revoke_enclave(address_of(ENCLAVE_KEY))
+        .await
+        .expect_err("revoking an unregistered key must fail");
+    let decoded = err
+        .downcast_ref::<alloy::contract::Error>()
+        .unwrap_or_else(|| panic!("not a contract error: {err:#}"))
+        .as_decoded_interface_error::<TEEMLVerifierErrors>();
+    assert!(
+        matches!(decoded, Some(TEEMLVerifierErrors::NotRegistered(_))),
+        "{err:#}"
+    );
+}
+
+/// A transaction that is never mined makes the method fail once the
+/// client's receipt timeout has passed, instead of waiting for ever.
+#[serial]
+#[tokio::test]
+async fn receipt_wait_stops_at_receipt_timeout() {
+    // Transactions are accepted but no block is ever mined
+    let chain = Chain::spawn(Anvil::new().arg("--no-mining"));
+    // An address with no code: the call is a plain transfer and needs no
+    // deployment, which could not be mined either
+    let client = chain
+        .client(ADMIN_KEY, Address::repeat_byte(0xAB))
+        .with_receipt_timeout(Duration::from_secs(1));
+    let tee = TEEVerifier::new(client);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        tee.revoke_enclave(address_of(ENCLAVE_KEY)),
+    )
+    .await
+    .expect("the receipt wait did not stop at the receipt timeout");
+    let err = result.expect_err("a transaction that is never mined has no receipt");
+    assert!(format!("{err:#}").contains("may still be mined"), "{err:#}");
+}
+
 /// Start a JSON-RPC proxy in front of `upstream` that holds every
 /// `eth_sendRawTransaction` until `senders` of them have arrived, and return its URL.
 ///

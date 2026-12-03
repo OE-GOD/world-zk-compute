@@ -1075,3 +1075,180 @@ mod tests {
         assert!(debug.contains("99"));
     }
 }
+
+/// Property tests of the chunked log fetch and the watch loop against a fake
+/// chain that answers `eth_getLogs` from the requested range.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use alloy::primitives::{Bytes, LogData, U256, U64};
+    use alloy::providers::{ProviderCall, RootProvider};
+    use alloy::rpc::client::{NoParams, RpcClient};
+    use alloy::transports::{mock::Asserter, TransportErrorKind, TransportResult};
+    use proptest::prelude::*;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct FakeState {
+        head: u64,
+        /// Blocks holding one `ResultFinalized` log each.
+        event_blocks: BTreeSet<u64>,
+        /// Outcome of the next `eth_getLogs` calls (true = fail); empty = succeed.
+        failures: VecDeque<bool>,
+        failures_on: bool,
+        /// Every range asked for, as (from, to).
+        ranges: Vec<(u64, u64)>,
+    }
+
+    struct FakeChain {
+        root: RootProvider,
+        state: Mutex<FakeState>,
+    }
+
+    impl FakeChain {
+        fn new(head: u64, event_blocks: BTreeSet<u64>, failures: Vec<bool>) -> Self {
+            Self {
+                root: RootProvider::new(RpcClient::mocked(Asserter::new())),
+                state: Mutex::new(FakeState {
+                    head,
+                    event_blocks,
+                    failures: failures.into(),
+                    failures_on: true,
+                    ranges: Vec::new(),
+                }),
+            }
+        }
+
+        fn answer(&self, filter: &Filter) -> TransportResult<Vec<Log>> {
+            let mut st = self.state.lock().unwrap();
+            let from = filter.get_from_block().expect("from block set");
+            let to = filter.get_to_block().expect("to block set");
+            st.ranges.push((from, to));
+            if st.failures_on && st.failures.pop_front().unwrap_or(false) {
+                return Err(TransportErrorKind::custom_str("eth_getLogs failed"));
+            }
+            Ok(st
+                .event_blocks
+                .range(from..=to)
+                .map(|&block| {
+                    let data = LogData::new(
+                        vec![topic_result_finalized(), B256::from(U256::from(block))],
+                        Bytes::new(),
+                    )
+                    .unwrap();
+                    Log {
+                        inner: alloy::primitives::Log {
+                            address: Address::ZERO,
+                            data,
+                        },
+                        block_number: Some(block),
+                        ..Default::default()
+                    }
+                })
+                .collect())
+        }
+    }
+
+    impl Provider for FakeChain {
+        fn root(&self) -> &RootProvider {
+            &self.root
+        }
+
+        fn get_block_number(&self) -> ProviderCall<NoParams, U64, u64> {
+            ProviderCall::ready(Ok(self.state.lock().unwrap().head))
+        }
+
+        fn get_logs<'a, 'b, 'c>(
+            &'a self,
+            filter: &'b Filter,
+        ) -> Pin<Box<dyn Future<Output = TransportResult<Vec<Log>>> + Send + 'c>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            let result = self.answer(filter);
+            Box::pin(async move { result })
+        }
+    }
+
+    fn block_of(event: &TEEEvent) -> u64 {
+        match event {
+            TEEEvent::ResultFinalized { block_number, .. } => *block_number,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    fn run<T>(f: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    proptest! {
+        /// fetch_events returns every event of the range exactly once, in
+        /// order, asking for at most `max_block_range` blocks per call.
+        #[test]
+        fn fetch_events_covers_range_in_bounded_chunks(
+            from in prop_oneof![0u64..1_000, (u64::MAX - 300)..=u64::MAX],
+            len in 0u64..200,
+            max_block_range in 0u64..24,
+            offsets in prop::collection::btree_set(0u64..200, 0..30),
+        ) {
+            let to = from.saturating_add(len);
+            let events: BTreeSet<u64> =
+                offsets.iter().filter_map(|o| from.checked_add(*o)).collect();
+            let chain = FakeChain::new(to, events.clone(), vec![]);
+            let got = run(fetch_events(&chain, Address::ZERO, from, to, max_block_range)).unwrap();
+            let got: Vec<u64> = got.iter().map(block_of).collect();
+            let want: Vec<u64> = events.range(from..=to).copied().collect();
+            prop_assert_eq!(got, want);
+            let span = max_block_range.max(1);
+            for &(a, b) in &chain.state.lock().unwrap().ranges {
+                prop_assert!(a <= b && b - a < span, "range {a}..={b} wider than {span}");
+            }
+        }
+
+        /// However eth_getLogs calls fail along the way, the watch loop
+        /// delivers every event from the first head on exactly once and in
+        /// order once a poll succeeds, and never asks for more than
+        /// `max_block_range` blocks at once.
+        #[test]
+        fn watch_loop_delivers_each_event_once_despite_failures(
+            start_head in 0u64..1_000,
+            max_block_range in 1u64..16,
+            advances in prop::collection::vec(0u64..40, 1..8),
+            failures in prop::collection::vec(any::<bool>(), 0..30),
+            offsets in prop::collection::btree_set(0u64..400, 0..60),
+        ) {
+            let events: BTreeSet<u64> = offsets.iter().map(|o| start_head + o).collect();
+            let chain = FakeChain::new(start_head, events.clone(), failures);
+            let mut cursor = WatchCursor::new(max_block_range);
+            let mut delivered = Vec::new();
+            run(async {
+                let mut deliver = |event: TEEEvent| delivered.push(block_of(&event));
+                for advance in &advances {
+                    let _ = poll_new_events(&chain, Address::ZERO, &mut cursor, &mut deliver).await;
+                    chain.state.lock().unwrap().head += advance;
+                }
+                chain.state.lock().unwrap().failures_on = false;
+                poll_new_events(&chain, Address::ZERO, &mut cursor, &mut deliver)
+                    .await
+                    .unwrap();
+            });
+            let st = chain.state.lock().unwrap();
+            prop_assert_eq!(cursor.next_block, Some(st.head + 1));
+            let want: Vec<u64> = events.range(start_head..=st.head).copied().collect();
+            prop_assert_eq!(delivered, want);
+            for &(a, b) in &st.ranges {
+                prop_assert!(
+                    a <= b && b - a < max_block_range,
+                    "range {a}..={b} wider than {max_block_range}"
+                );
+            }
+        }
+    }
+}

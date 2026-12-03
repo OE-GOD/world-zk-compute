@@ -105,6 +105,8 @@ paths:
           required: false
           description: >
             Cursor-based pagination: return results after this result ID.
+            Only valid with the default sort (block_number desc) and not
+            together with offset; an ID that matches no result is a 400.
           schema:
             type: string
           example: "0x0101010101010101010101010101010101010101010101010101010101010101"

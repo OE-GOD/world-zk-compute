@@ -574,7 +574,8 @@ jobs:
       - name: Run postgres integration tests
         env:
           DATABASE_URL: postgres://test:test@localhost:5432/indexer_test
-        run: cargo test -p tee-indexer --features postgres -- --ignored
+        # The tests share one database and each clears its tables first.
+        run: cargo test -p tee-indexer --features postgres -- --ignored --test-threads=1
 
       - name: Verify schema tables exist
         env:

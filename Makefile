@@ -221,19 +221,21 @@ smoke-test: ## Run cross-service E2E smoke test
 
 # ── Audit ───────────────────────────────────────────────────────────────────
 
-audit: ## Run security audit on all dependencies
-	cargo audit --manifest-path sdk/Cargo.toml 2>/dev/null || true
-	cargo audit --manifest-path services/operator/Cargo.toml 2>/dev/null || true
-	cargo audit --manifest-path tee/enclave/Cargo.toml 2>/dev/null || true
-	cd sdk/python && pip-audit 2>/dev/null || true
-	cd sdk/typescript && npm audit 2>/dev/null || true
+audit: ## Run security audit on all dependencies (the lockfiles security-audit.yml audits)
+	@status=0; \
+	cargo audit || status=1; \
+	cargo audit --file examples/xgboost-remainder/Cargo.lock || status=1; \
+	cargo audit --file private-input-server/Cargo.lock || status=1; \
+	(cd sdk/python && pip-audit) || status=1; \
+	(cd sdk/typescript && npm audit --audit-level=high) || status=1; \
+	exit $$status
 
 # ── Docs ────────────────────────────────────────────────────────────────────
 
 docs: ## Generate API documentation for all SDKs
-	cargo doc --manifest-path sdk/Cargo.toml --no-deps 2>/dev/null || true
-	cd sdk/typescript && npx typedoc 2>/dev/null || echo "Run: npm i -D typedoc"
-	cd sdk/python && python3 -m pdoc worldzk -o docs/ 2>/dev/null || echo "Run: pip install pdoc"
+	cargo doc --manifest-path sdk/Cargo.toml --no-deps
+	cd sdk/typescript && { npx --no-install typedoc || { echo "Run: npm i -D typedoc"; exit 1; }; }
+	cd sdk/python && { python3 -m pdoc worldzk -o docs/ || { echo "Run: pip install pdoc"; exit 1; }; }
 
 # ── Clean ────────────────────────────────────────────────────────────────────
 

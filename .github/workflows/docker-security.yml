@@ -58,6 +58,8 @@ jobs:
           exit-code: '1'
           format: 'sarif'
           output: 'trivy-${{ steps.name.outputs.slug }}.sarif'
+          # Without this a SARIF run reports, and fails on, every severity.
+          limit-severities-for-sarif: true
 
       - name: Upload Trivy SARIF to GitHub Security
         uses: github/codeql-action/upload-sarif@v3

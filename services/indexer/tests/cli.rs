@@ -17,10 +17,14 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn run<S: AsRef<OsStr>>(args: &[S]) -> (Output, usize) {
     let deadline = Instant::now() + TIMEOUT;
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tee-indexer"))
-        .args(args)
-        .env_clear()
-        .env("PORT", "not-a-port")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tee-indexer"));
+    command.args(args).env_clear().env("PORT", "not-a-port");
+    // A coverage build writes its profile where LLVM_PROFILE_FILE says, and
+    // into the working directory without it.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = command
         .current_dir(dir.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -207,4 +211,64 @@ fn no_arguments_start_the_service() {
     let (out, _) = run::<&str>(&[]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(text(&out.stderr).contains("invalid PORT"), "{out:?}");
+}
+
+/// Run the binary without arguments in an empty directory, with only `env`
+/// set. Returns the output.
+fn run_with_env(env: &[(&str, &str)]) -> Output {
+    let deadline = Instant::now() + TIMEOUT;
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tee-indexer"));
+    command.env_clear().envs(env.iter().copied());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = command
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let no_args: [&str; 0] = [];
+    let stdout = read_in_background(child.stdout.take().unwrap());
+    let stderr = read_in_background(child.stderr.take().unwrap());
+    let status = wait_or_kill(&mut child, deadline, &no_args);
+    Output {
+        status,
+        stdout: recv_before(&stdout, deadline, "stdout", &no_args),
+        stderr: recv_before(&stderr, deadline, "stderr", &no_args),
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+    /// Start-up output names the RPC and database servers by scheme, host
+    /// and port only: no user name, password, path or query of either URL.
+    /// (A build without Postgres support stops right after logging them.)
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn prop_startup_output_shows_no_secret_of_the_rpc_or_database_url(
+        user in "u[a-z]{7,12}",
+        password in "p[A-Za-z0-9]{15,24}",
+        api_key in "k[A-Za-z0-9]{15,24}",
+        db_name in "d[a-z]{7,12}",
+    ) {
+        let rpc_url = format!("https://{user}:{password}@rpc.example.com/v2/{api_key}?token={api_key}");
+        let database_url =
+            format!("postgres://{user}:{password}@db.example.com:5432/{db_name}?sslmode=require");
+        let out = run_with_env(&[
+            ("RPC_URL", rpc_url.as_str()),
+            ("DB_TYPE", "postgres"),
+            ("DATABASE_URL", database_url.as_str()),
+            ("LOG_FORMAT", "text"),
+        ]);
+        let output = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        proptest::prop_assert!(output.contains("rpc.example.com"), "{}", output);
+        proptest::prop_assert!(output.contains("db.example.com"), "{}", output);
+        for secret in [&user, &password, &api_key, &db_name] {
+            proptest::prop_assert!(!output.contains(secret.as_str()), "{} in {}", secret, output);
+        }
+    }
 }

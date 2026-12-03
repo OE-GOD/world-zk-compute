@@ -28,7 +28,7 @@
 use crate::ipfs::IpfsClient;
 use crate::queue::QueuedJob;
 use crate::redact;
-use crate::validation::read_body_capped;
+use crate::validation::{checked_url_client, get_capped, Validator};
 use alloy::primitives::B256;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -94,9 +94,7 @@ impl InputPrefetcher {
     pub fn new(ipfs_client: Arc<IpfsClient>, config: PrefetchConfig) -> Self {
         // Building fails only when the TLS backend cannot start, which is
         // what makes reqwest::Client::new() panic too
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
+        let http_client = checked_url_client(Duration::from_secs(30))
             .expect("failed to build the prefetch HTTP client");
         // With no permit no prefetch would ever finish; 0 is taken as 1
         // Semaphore::new panics above MAX_PERMITS
@@ -348,15 +346,9 @@ async fn fetch_input_for_prefetch(
             .fetch_at_most(url, config.max_input_size)
             .await?
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        // The error of a failed request names the URL, whose path can hold a
-        // key
-        let response = http_client
-            .get(url)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-
-        read_body_capped(response, config.max_input_size).await?
+        // The URL comes from the request: checked before any request
+        Validator::new().validate_url(url)?;
+        get_capped(http_client, url, config.max_input_size).await?
     } else if url.starts_with("data:") {
         // Data URL - decode inline
         use base64::Engine;
@@ -434,18 +426,41 @@ mod tests {
         .unwrap()
     }
 
+    /// An input URL that names an internal host, or uses http, is refused
+    /// before any request is made. An http(s) URL of a gateway is taken as
+    /// an http(s) URL, not handed to the IPFS client as if it were a CID.
     #[tokio::test]
-    async fn test_http_gateway_url_is_fetched_as_http() {
-        let addr = serve_test_gateway().await;
-        // The IPFS client's own gateway has no content, so it cannot serve the URL
-        let ipfs = ipfs_client_with_gateway(format!("http://{addr}/other-gateway/"));
+    async fn test_input_url_to_internal_host_is_not_prefetched() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let addr = crate::test_support::serve_http(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (200, b"gateway content".to_vec())
+        })
+        .await;
+        let ipfs = ipfs_client_with_gateway(format!("http://{addr}/ipfs/"));
 
-        let url = format!("http://{addr}/ipfs/{TEST_CID}");
-        let data =
-            fetch_input_for_prefetch(&ipfs, &test_http_client(), &url, &PrefetchConfig::default())
-                .await
-                .unwrap();
-        assert_eq!(data, b"gateway content");
+        for url in [
+            format!("http://{addr}/ipfs/{TEST_CID}"),
+            format!("https://{addr}/input"),
+        ] {
+            let err = fetch_input_for_prefetch(
+                &ipfs,
+                &test_http_client(),
+                &url,
+                &PrefetchConfig::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<ValidationError>(),
+                    Some(ValidationError::InvalidUrl(_)) | Some(ValidationError::SsrfBlocked(_))
+                ),
+                "{url}: expected a URL check error, got {err}"
+            );
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -493,10 +508,22 @@ mod tests {
             ..PrefetchConfig::default()
         };
 
-        for url in [format!("http://{addr}/input"), TEST_CID.to_string()] {
-            let err = fetch_input_for_prefetch(&ipfs, &test_http_client(), &url, &config)
-                .await
-                .unwrap_err();
+        // A loopback http URL does not pass the URL check, so the http read
+        // is taken with the prefetcher's GET directly
+        let http_url = format!("http://{addr}/input");
+        let results = [
+            (
+                http_url.clone(),
+                get_capped(&test_http_client(), &http_url, LIMIT).await,
+            ),
+            (
+                TEST_CID.to_string(),
+                fetch_input_for_prefetch(&ipfs, &test_http_client(), TEST_CID, &config).await,
+            ),
+        ];
+
+        for (url, result) in results {
+            let err = result.unwrap_err();
 
             match err.downcast_ref::<ValidationError>() {
                 Some(ValidationError::BodyTooLarge { max, read }) => {
@@ -520,8 +547,7 @@ mod tests {
             ..PrefetchConfig::default()
         };
 
-        let url = format!("http://{addr}/input");
-        let data = fetch_input_for_prefetch(&ipfs, &test_http_client(), &url, &config)
+        let data = fetch_input_for_prefetch(&ipfs, &test_http_client(), TEST_CID, &config)
             .await
             .unwrap();
         assert_eq!(data.len(), DECOMPRESSED);
@@ -568,14 +594,16 @@ mod tests {
         })
         .await;
 
-        let ipfs = Arc::new(IpfsClient::new(IpfsConfig::default()).unwrap());
+        // Fetched through the IPFS client: a loopback http URL does not pass
+        // the URL check
+        let ipfs = Arc::new(ipfs_client_with_gateway(format!("http://{addr}/ipfs/")));
         let config = PrefetchConfig {
             max_concurrent: 2,
             ..PrefetchConfig::default()
         };
         let prefetcher = InputPrefetcher::new(ipfs, config);
         let jobs: Vec<QueuedJob> = (0..JOBS)
-            .map(|id| queued_job(id, format!("http://{addr}/input/{id}"), b"input"))
+            .map(|id| queued_job(id, format!("{TEST_CID}/{id}"), b"input"))
             .collect();
         for job in &jobs {
             prefetcher.prefetch(job);
@@ -656,5 +684,87 @@ mod tests {
         let stats = prefetcher.stats().await;
         assert_eq!(stats.cached_entries, 1);
         assert_eq!(stats.cached_bytes, 5);
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Spellings of 127.0.0.1 that the URL parser, and so the HTTP
+        /// client, reads as 127.0.0.1
+        const LOOPBACK_SPELLINGS: &[&str] = &[
+            "127.0.0.1",
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "0177.0.0.01",
+            "127.0.0.1.",
+            "localhost",
+            "LocalHost.",
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// An input URL whose host is the local machine, however it is
+            /// spelled, is refused with a URL check error before any
+            /// connection is made: a listener on 127.0.0.1 never accepts a
+            /// connection. Connections are counted, not HTTP requests, so
+            /// that an https URL (whose TLS handshake a plain listener could
+            /// never answer) is checked as strictly as an http one.
+            #[test]
+            fn prop_input_url_to_local_host_is_never_requested(
+                host in prop::sample::select(LOOPBACK_SPELLINGS),
+                https in any::<bool>(),
+                path in "(/[a-zA-Z0-9_-]{1,8}){1,3}",
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (connections, result, url) = runtime.block_on(async {
+                    // Counts every TCP connection, then closes it, so a client
+                    // that got through fails at once (http or https).
+                    let connections = Arc::new(AtomicUsize::new(0));
+                    let counted = connections.clone();
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        while let Ok((stream, _)) = listener.accept().await {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            drop(stream);
+                        }
+                    });
+                    let ipfs = ipfs_client_with_gateway(format!("http://{addr}/ipfs/"));
+                    let scheme = if https { "https" } else { "http" };
+                    let url = format!("{scheme}://{host}:{}{path}", addr.port());
+                    let http_client = crate::validation::checked_url_client(
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+                    let result = fetch_input_for_prefetch(
+                        &ipfs,
+                        &http_client,
+                        &url,
+                        &PrefetchConfig::default(),
+                    )
+                    .await;
+                    (connections.load(Ordering::SeqCst), result, url)
+                });
+                prop_assert_eq!(connections, 0, "{} reached the local listener", url);
+                let err = result.expect_err("a local URL must not be fetched");
+                prop_assert!(
+                    matches!(
+                        err.downcast_ref::<ValidationError>(),
+                        Some(ValidationError::InvalidUrl(_))
+                            | Some(ValidationError::SsrfBlocked(_))
+                    ),
+                    "{}: expected a URL check error, got {}", url, err
+                );
+            }
+        }
     }
 }

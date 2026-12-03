@@ -93,7 +93,6 @@ services:
               capabilities: [gpu]
     environment:
       - CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
-      - REMAINDER_GPU=1
       - RUST_LOG=${RUST_LOG:-info}
     ports:
       - "${WARM_PROVER_PORT:-3000}:3000"

@@ -5,17 +5,19 @@ import {PoseidonSponge} from "./PoseidonSponge.sol";
 
 /// @title DAGBatchVerifier
 /// @notice Multi-transaction batch verification for DAG circuits that exceed block gas limits.
-/// @dev Full DAG verification for the XGBoost 88-layer circuit costs ~254M gas in a single
-///      transaction, far exceeding the Ethereum 30M block gas limit. This library splits
+/// @dev Full DAG verification for the 88-layer phase1a fixture costs about 198M gas in a
+///      single transaction (eth_estimateGas on Anvil), far exceeding the Ethereum 30M block gas limit. This library splits
 ///      verification into multiple transactions (start + continue + finalize), each staying
 ///      under 30M gas. The full proof is re-supplied via calldata each batch (~16 gas/byte,
 ///      cheaper than persisting in storage at ~20K gas/slot). Only sponge state, bindings,
 ///      and output eval are persisted between batches.
 ///
-///      Gas profile for 88-layer XGBoost circuit (15 total txs):
-///        - Start:    ~17.5M gas (1 tx -- setup, transcript init, output challenge squeeze)
-///        - Continue: ~13-28M gas per tx (11 txs -- 8 compute layers each)
-///        - Finalize: ~9-22M gas per tx (3 txs -- 16 input eval groups each)
+///      Gas profile for the 88-layer phase1a fixture (19 txs + optional cleanup), measured
+///      as gasUsed of real transactions on Anvil:
+///        - Start:    8.6M gas (1 tx -- setup, transcript init, output challenge squeeze)
+///        - Continue: 15.9-27.2M gas per tx (15 txs -- up to 6 compute layers each)
+///        - Finalize: 14.7-27.7M gas per tx (3 txs -- up to 16 input eval groups each)
+///        - Cleanup:  1.8M gas (optional)
 ///
 ///      Smaller circuits with fewer layers/groups will use fewer transactions.
 library DAGBatchVerifier {
@@ -24,39 +26,32 @@ library DAGBatchVerifier {
     // ========================================================================
 
     /// @notice Number of compute layers processed per batch transaction
-    /// @dev Chosen based on gas profiling of the 88-layer XGBoost DAG circuit:
+    /// @dev Chosen from gas measurements of the 88-layer phase1a fixture
+    ///      (contracts/test/fixtures/phase1a_dag_fixture.json):
     ///
-    ///      Gas profiling results (88 compute layers, sample_model):
-    ///        - Total single-tx cost: ~252M gas (far exceeds 30M block gas limit)
-    ///        - Per-layer cost varies: ~1.5M-3.5M gas depending on layer complexity
-    ///        - Average per-layer: ~2.9M gas
-    ///        - 8 layers/batch => ~13M-28M gas per batch (all under 30M limit)
-    ///        - 88 / 8 = 11 compute batches
+    ///        - Single-tx verifyDAGProof: 198,259,338 gas (eth_estimateGas on Anvil),
+    ///          far above a 30M block gas limit.
+    ///        - LAYERS_PER_BATCH = 6: 88 / 6 = 15 continue batches. As real transactions
+    ///          on Anvil, continue gasUsed is 15,889,470-27,157,566. In
+    ///          test_dag_batch_gas_per_batch the largest continue is 29,302,222. Every
+    ///          step is under 30M.
+    ///        - LAYERS_PER_BATCH = 7: the first continue batch uses 30,918,552 gas in
+    ///          test_dag_batch_gas_per_batch, over 30M.
+    ///        - LAYERS_PER_BATCH = 8: 11 continue batches; as real transactions on Anvil
+    ///          two of them use 31,375,657 and 31,688,290 gas, over 30M.
     ///
-    ///      Trade-offs considered:
-    ///        - LAYERS_PER_BATCH = 4:  22 batches, ~7-14M gas each. Safe margin but
-    ///          more transactions = higher total overhead from cross-batch storage I/O
-    ///          (~5K gas per sstore for bindings persistence per batch).
-    ///        - LAYERS_PER_BATCH = 8:  11 batches, ~13-28M gas each. Sweet spot --
-    ///          all batches fit within 30M limit with margin, minimizes total tx count.
-    ///        - LAYERS_PER_BATCH = 16: 6 batches, ~26-56M gas each. Some batches
-    ///          would exceed 30M limit for complex layers. Not viable.
-    ///
-    ///      The value 8 provides the best balance: fewest transactions while staying
-    ///      safely under the 30M block gas limit for all observed layer combinations.
+    ///      6 is used: it is the largest value tried for which every step of this fixture
+    ///      stays under 30M in both measurements. (7 was only measured in the test.)
+    ///      Per-layer cost varies with layer complexity, so batches are not equally heavy.
     ///
     ///      Adjusting for different circuits:
-    ///        Smaller circuits with fewer or simpler layers (fewer sumcheck rounds,
-    ///        fewer atoms per layer) can safely increase this value. For example,
-    ///        a 20-layer circuit with 2-round sumchecks may tolerate 16 layers/batch.
-    ///        To determine the right value for a new circuit:
-    ///          1. Deploy and run single-tx verification on a high-gas-limit testnet
-    ///             (e.g., Anvil with --gas-limit 500000000) to measure total gas.
-    ///          2. Divide total gas by number of compute layers for avg per-layer cost.
-    ///          3. Set LAYERS_PER_BATCH = floor(25M / avg_per_layer_gas) to leave ~5M
-    ///             margin for storage I/O and proof decoding overhead per batch.
+    ///        Circuits with fewer or simpler layers (fewer sumcheck rounds, fewer atoms
+    ///        per layer) may tolerate a larger value. To choose a value for a new circuit,
+    ///        run the batch pipeline on a high-gas-limit chain (e.g., Anvil with
+    ///        --gas-limit 500000000) and take the largest value for which every continue
+    ///        transaction stays under the target block gas limit with some margin.
     ///        The 30M limit is Ethereum mainnet; L2s with higher limits allow larger batches.
-    uint256 internal constant LAYERS_PER_BATCH = 8;
+    uint256 internal constant LAYERS_PER_BATCH = 6;
 
     /// @notice Number of committed input eval groups processed per finalize transaction
     /// @dev Chosen based on gas profiling of input layer verification:
@@ -64,18 +59,20 @@ library DAGBatchVerifier {
     ///      Gas profiling results (34 eval groups from XGBoost sample_model):
     ///        - Per-group cost: ~0.5M-1.4M gas (varies by group size and claim count)
     ///        - Groups with 2 claims (groups 12, 25) cost more due to RLC aggregation
-    ///        - 16 groups/finalize => ~9M-22M gas per finalize tx
+    ///        - 16 groups/finalize => 14.7M-27.7M gas per finalize tx (measured, real
+    ///          transactions on Anvil, phase1a fixture)
     ///        - 34 / 16 = 3 finalize transactions (16 + 16 + 2)
     ///
     ///      Trade-offs considered:
     ///        - GROUPS_PER_FINALIZE_BATCH = 8:  5 finalize txs, ~4.5-11M gas each.
     ///          Very safe but adds 2 extra transactions with storage overhead.
-    ///        - GROUPS_PER_FINALIZE_BATCH = 16: 3 finalize txs, ~9-22M gas each.
+    ///        - GROUPS_PER_FINALIZE_BATCH = 16: 3 finalize txs, 14.7-27.7M gas each (measured).
     ///          All under 30M limit. Good balance of tx count vs gas per tx.
     ///        - GROUPS_PER_FINALIZE_BATCH = 34: 1 finalize tx, ~22-48M gas.
     ///          Would exceed 30M for large circuits. Not viable.
     ///
-    ///      Total verification pipeline: 1 start + 11 continue + 3 finalize = 15 txs.
+    ///      Total verification pipeline: 1 start + 15 continue + 3 finalize = 19 txs
+    ///      (plus an optional cleanup tx).
     ///
     ///      Adjusting for different circuits:
     ///        The number of eval groups equals the number of committed input claims
@@ -331,7 +328,7 @@ library DAGBatchVerifier {
 
     /// @notice Calculate the number of compute batch transactions needed
     /// @dev Uses ceiling division: (N + LAYERS_PER_BATCH - 1) / LAYERS_PER_BATCH.
-    ///      For 88 layers with LAYERS_PER_BATCH=8, this returns 11.
+    ///      For 88 layers with LAYERS_PER_BATCH=6, this returns 15.
     /// @param numComputeLayers Total number of compute layers in the DAG circuit
     /// @return The number of continueDAGBatchVerify() calls required
     function computeNumComputeBatches(uint256 numComputeLayers) internal pure returns (uint256) {

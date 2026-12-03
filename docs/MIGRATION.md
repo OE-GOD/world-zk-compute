@@ -122,11 +122,11 @@ Update the operator configuration:
 
 ```toml
 # services/operator config
-risc0_version = "3.0"
-image_ids = ["0xNEW_IMAGE_ID_1", "0xNEW_IMAGE_ID_2"]
 tee_verifier_address = "0x..."
-remainder_verifier_address = "0x..."
 ```
+
+The operator config file rejects unknown keys; see
+`services/operator/config.example.toml` for every key it accepts.
 
 Restart the operator service after configuration changes.
 

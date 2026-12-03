@@ -33,8 +33,15 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     // ========================================================================
 
     /// @notice Registered circuit configuration
+    /// @dev circuitHash (here and in DAGCircuitConfig) is the key circuits are registered
+    ///      under, and _setupTranscript absorbs it as the first Fiat-Shamir input. A proof
+    ///      therefore verifies only if it equals the circuit-description hash Remainder's
+    ///      prover absorbed: SHA3-256 of the serde_json-serialized GKRCircuitDescription
+    ///      (CircuitHashType::Sha3_256, Remainder's default; computed by
+    ///      remainder::prover::helpers::get_circuit_description_hash_as_field_elems).
+    ///      It is not the SHA-256 model-description hash some example code computes.
     struct CircuitConfig {
-        bytes32 circuitHash; // SHA-256 of circuit description
+        bytes32 circuitHash; // Remainder circuit-description hash (see @dev above)
         GKRVerifier.CircuitDescription description;
         bool active;
         string name; // Human-readable name (e.g., "XGBoost-5feat-10trees")
@@ -219,7 +226,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
 
     /// @notice Verify a Remainder proof
     /// @param proof ABI-encoded proof data (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 hash of the circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs Public input values
     /// @param gensData ABI-encoded Pedersen generators for PODP verification
     /// @return valid Whether the proof is valid
@@ -304,7 +311,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     /// @notice Verify a Remainder proof using the hybrid Groth16 approach
     /// @dev Flow: decode inner proof → replay transcript → verify Groth16 → EC checks
     /// @param innerProof ABI-encoded inner GKR proof (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 hash of the circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs Public input values
     /// @param gensData ABI-encoded Pedersen generators
     /// @param groth16Proof Groth16 proof (8 uint256 values: A.x, A.y, B.x1, B.x0, B.y1, B.y0, C.x, C.y)
@@ -1003,7 +1010,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     // ========================================================================
 
     /// @notice Register a new circuit configuration
-    /// @param circuitHash SHA-256 hash of the circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param numLayers Number of GKR circuit layers
     /// @param layerSizes Size of each layer
     /// @param layerTypes Type of each layer (0=add, 1=mul, 2=const, 3=input)
@@ -1119,7 +1126,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     // ========================================================================
 
     /// @notice Register a DAG circuit
-    /// @param circuitHash SHA-256 of circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param descData ABI-encoded DAGCircuitDescription fields:
     ///        (uint256 numComputeLayers, uint256 numInputLayers, uint8[] layerTypes,
     ///         uint256[] numSumcheckRounds, uint256[] atomOffsets, uint256[] atomTargetLayers,
@@ -1170,7 +1177,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
 
     /// @notice Verify a DAG circuit proof (compute layers only — input layers verified separately)
     /// @param proof Proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of the registered DAG circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs ABI-encoded public input values
     /// @param gensData Pedersen generator points
     /// @return valid True if the proof verifies successfully
@@ -1217,7 +1224,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         GKRDAGVerifier.verifyInputLayers(ctx, sponge);
 
         valid = true;
-        _emitDAGProofVerified(circuitHash, "direct");
+        _emitDAGProofVerified(circuitHash, true, "direct");
     }
 
     // ========================================================================
@@ -1227,7 +1234,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     /// @notice Verify a DAG circuit proof using the hybrid Groth16 approach.
     /// @dev Flow: decode inner proof → replay transcript → verify Groth16 → EC checks
     /// @param innerProof Inner GKR proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of the registered DAG circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs ABI-encoded public input values
     /// @param gensData Pedersen generator points
     /// @param groth16Proof Groth16 proof (8 uint256: 2 G1 points + 1 G2 point)
@@ -1290,12 +1297,12 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
             );
             if (!ecValid) revert ProofVerificationFailed();
         }
-        _emitDAGProofVerified(circuitHash, "groth16");
+        _emitDAGProofVerified(circuitHash, true, "groth16");
     }
 
     /// @dev Emit DAGProofVerified (extracted to reduce stack depth in callers)
-    function _emitDAGProofVerified(bytes32 hash, string memory method) internal {
-        emit DAGProofVerified(hash, true, method);
+    function _emitDAGProofVerified(bytes32 hash, bool valid, string memory method) internal {
+        emit DAGProofVerified(hash, valid, method);
     }
 
     /// @dev Validate DAG circuit registration, proof format, generators
@@ -1444,7 +1451,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
 
     /// @notice Verify a DAG proof via Stylus verifier (delegated verification)
     /// @param proof Proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs Public input values
     /// @param gensData Pedersen generators
     /// @return valid Whether the proof is valid
@@ -1473,7 +1480,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         bytes memory circuitDescData = _encodeFlatCircuitDesc(config.description);
 
         valid = _callStylusVerifier(stylusVerifier, proof, publicInputs, gensData, circuitDescData);
-        _emitDAGProofVerified(circuitHash, "stylus");
+        _emitDAGProofVerified(circuitHash, valid, "stylus");
     }
 
     /// @dev Call the Stylus verifier via staticcall
@@ -1528,7 +1535,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
 
     /// @notice Verify a DAG proof via hybrid Stylus+Groth16 path
     /// @param proof Proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs Public input values
     /// @param gensData Pedersen generators
     /// @param ecGroth16Proof The 8-element Groth16 proof (A, B, C points)
@@ -1553,7 +1560,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         }
 
         valid = _execHybridStylusGroth16(circuitHash, proof, publicInputs, gensData, ecGroth16Proof);
-        _emitDAGProofVerified(circuitHash, "stylus-groth16");
+        _emitDAGProofVerified(circuitHash, valid, "stylus-groth16");
     }
 
     /// @dev Execute hybrid Stylus+Groth16 verification.
@@ -1606,7 +1613,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
 
     /// @notice Verify a DAG proof via hybrid Stylus + chunked Groth16 path
     /// @param proof Proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs Public input values
     /// @param gensData Pedersen generators
     /// @param ecGroth16Proofs Array of 8-element Groth16 proofs (one per chunk)
@@ -1637,7 +1644,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         valid = _execHybridStylusGroth16Chunked(
             circuitHash, proof, publicInputs, gensData, ecGroth16Proofs, totalChunks, opsDigest
         );
-        _emitDAGProofVerified(circuitHash, "stylus-groth16-chunked");
+        _emitDAGProofVerified(circuitHash, valid, "stylus-groth16-chunked");
     }
 
     /// @dev Execute hybrid Stylus + chunked Groth16 verification.
@@ -1990,7 +1997,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     ///      cleanup, the storage slots are zeroed and cannot be reused -- starting a new verification
     ///      for the same circuit in a later block produces a different session ID.
     /// @param proof Proof blob (starts with "REM1" selector)
-    /// @param circuitHash SHA-256 of the registered DAG circuit description
+    /// @param circuitHash Circuit hash (see CircuitConfig.circuitHash)
     /// @param publicInputs ABI-encoded public input values
     /// @param gensData Pedersen generator points
     /// @return sessionId Unique session identifier for subsequent continue/finalize calls
@@ -2318,7 +2325,7 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
         emit DAGBatchFinalizeProgress(sessionId, groupsDone, totalGroups);
         if (finalized) {
             emit DAGBatchFinalized(sessionId, session.circuitHash);
-            _emitDAGProofVerified(session.circuitHash, "batch");
+            _emitDAGProofVerified(session.circuitHash, true, "batch");
         }
     }
 
@@ -2668,7 +2675,8 @@ contract RemainderVerifier is UUPSUpgradeable, Pausable, ReentrancyGuard {
     /// @notice Set up the initial Fiat-Shamir transcript matching Remainder's ECTranscript protocol
     /// @dev Absorbs: circuit hash Fq pair (2) + public inputs (N) + pub hash chain (2) +
     ///      EC commitment points (M*2) + EC hash chain (2) = 6 + N + M*2 absorbs total
-    /// @param circuitHash SHA3-256 hash of the circuit description
+    /// @param circuitHash Remainder circuit-description hash, SHA3-256 of the serde_json
+    ///        GKRCircuitDescription (see CircuitConfig.circuitHash)
     /// @param pubInputs Decoded public input values
     /// @param gkrProof Decoded proof (for extracting EC commitment points from input proofs)
     /// @return sponge Initialized transcript ready for GKRVerifier

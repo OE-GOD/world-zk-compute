@@ -110,8 +110,10 @@ contract StylusHybridE2E is Script {
         // Phase 4: Test Hybrid Stylus+Groth16 path. It runs only with an EC verifier and a proof
         // file; once it runs it must return true, so a false result fails the run instead of
         // being logged as a warning. The EC verifier is checked first: foundry.toml lets scripts
-        // read only test/fixtures, and vm.isFile reverts on any other path, so a run without an EC
-        // verifier must not look at the proof file.
+        // read only test/fixtures and ../target/ec_groth16_proof.json (the file the shell script
+        // writes), and vm.isFile reverts on any other path and on that path when the file is missing
+        // (the shell script passes an empty path then), so a run without an EC verifier must not look
+        // at the proof file.
         string memory proofFile = cfg.ecGroth16ProofFile;
         bool haveProofFile = cfg.ecGroth16Verifier != address(0) && bytes(proofFile).length > 0 && vm.isFile(proofFile);
         if (!haveProofFile) {

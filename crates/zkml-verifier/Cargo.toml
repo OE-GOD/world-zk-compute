@@ -3,9 +3,9 @@ name = "zkml-verifier"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Chain-agnostic GKR+Hyrax zero-knowledge proof verifier for ML inference"
+description = "Chain-agnostic GKR+Hyrax proof verifier for ML inference"
 repository = "https://github.com/OE-GOD/world-zk-compute"
-keywords = ["zkml", "gkr", "hyrax", "zero-knowledge", "verifier"]
+keywords = ["zkml", "gkr", "hyrax", "verifier"]
 categories = ["cryptography"]
 readme = "README.md"
 exclude = ["fuzz/", "python/", "tests/", "benches/"]
@@ -34,6 +34,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.10"
 
 [[bench]]
 name = "verify_bench"

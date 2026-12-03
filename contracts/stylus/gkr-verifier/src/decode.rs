@@ -473,6 +473,7 @@ impl<'a> ProofDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::panic_message;
 
     /// Helper: encode a U256 as 32 big-endian bytes and append to a buffer.
     fn push_u256(buf: &mut Vec<u8>, val: U256) {
@@ -957,5 +958,39 @@ mod tests {
 
         let result = ProofDecoder::extract_embedded_public_inputs(&buf);
         assert_eq!(result.len(), 0);
+    }
+
+    proptest::proptest! {
+        /// hasAgg is a flag: any value other than 0 or 1 is refused, not
+        /// read as "no aggregation".
+        #[test]
+        fn prop_has_agg_other_than_zero_or_one_is_refused(v in 2u64..u64::MAX) {
+            let mut buf = layer_proof_prefix();
+            push_u256(&mut buf, U256::from_u64(v));
+            let msg = panic_message(|| ProofDecoder::new(&buf).decode_committed_layer_proof());
+            proptest::prop_assert_eq!(msg.unwrap_or_default(), "hasAgg must be 0 or 1");
+        }
+
+        /// A skipped section that does not fit in the data, including one
+        /// whose byte length overflows, is refused instead of moving the
+        /// offset anywhere else.
+        #[test]
+        fn prop_skip_past_the_data_is_refused(
+            section in 0usize..3,
+            count in 1u64..u64::MAX,
+            slack in 0usize..8,
+        ) {
+            let mut buf = layer_proof_prefix();
+            push_usize(&mut buf, 1); // hasAgg
+            // Empty sections before the one under test, then its count and
+            // fewer bytes than one of its items.
+            for _ in 0..section {
+                push_usize(&mut buf, 0);
+            }
+            push_u256(&mut buf, U256::from_u64(count));
+            buf.extend(core::iter::repeat_n(0u8, slack * 8));
+            let msg = panic_message(|| ProofDecoder::new(&buf).decode_committed_layer_proof());
+            proptest::prop_assert_eq!(msg.unwrap_or_default(), "skip: out of bounds");
+        }
     }
 }

@@ -327,9 +327,9 @@ if [ -n "$GAS_USED" ]; then
     echo "  Gas used:         $GAS_USED (${GAS_M}M)"
     echo ""
     echo "  --- Comparison with Solidity ---"
-    echo "  Solidity DAG:     252M gas (15 transactions)"
+    echo "  Solidity DAG:     198M gas (single tx, eth_estimateGas on Anvil, phase1a fixture)"
     echo "  Stylus:           ${GAS_M}M gas (1 transaction)"
-    SAVINGS=$(echo "scale=1; (252000000 - $GAS_USED) * 100 / 252000000" | bc)
+    SAVINGS=$(echo "scale=1; (198259338 - $GAS_USED) * 100 / 198259338" | bc)
     echo "  Gas savings:      ${SAVINGS}%"
     echo ""
 

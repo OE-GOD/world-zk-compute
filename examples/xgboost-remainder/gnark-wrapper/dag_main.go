@@ -100,9 +100,12 @@ type DAGWitnessJSON struct {
 }
 
 // dagConfigFromWitness builds a DAGCircuitConfig from the parsed witness JSON.
-func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
+func dagConfigFromWitness(w *DAGWitnessJSON) (DAGCircuitConfig, error) {
 	nLayers := w.Config.NumComputeLayers
 	desc := w.DAGCircuitDescription
+	if nLayers < 0 || w.Config.NumInputGroups < 0 || w.Config.NumPublicClaims < 0 || w.Config.OutputNumVars < 0 {
+		return DAGCircuitConfig{}, fmt.Errorf("negative layer, input group, public claim or output variable count")
+	}
 
 	layerNumVars := make([]int, nLayers)
 	layerDegrees := make([]int, nLayers)
@@ -130,6 +133,9 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 	outputNumVars := w.Config.OutputNumVars
 	for i := 0; i < nLayers; i++ {
 		nc := layerNumClaims[i]
+		if nc < 0 {
+			return DAGCircuitConfig{}, fmt.Errorf("layer %d: negative claim count %d", i, nc)
+		}
 		pointTemplates[i] = make([][]int, nc)
 		pointTemplateSources[i] = make([]int, nc)
 
@@ -138,6 +144,9 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 		inEnd := desc.IncomingOffsets[i+1]
 		atomClaims := inEnd - inStart
 		outputClaims := nc - atomClaims
+		if atomClaims < 0 || outputClaims < 0 {
+			return DAGCircuitConfig{}, fmt.Errorf("layer %d: %d incoming atoms for %d claims", i, atomClaims, nc)
+		}
 
 		// Output claims first (from virtual output layer, source = -1)
 		for k := 0; k < outputClaims; k++ {
@@ -154,7 +163,7 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 			globalAtomIdx := desc.IncomingAtomIdx[inStart+k]
 
 			// Find source layer
-			sourceLayer := 0
+			sourceLayer := -1
 			for li := 0; li < nLayers; li++ {
 				atomStart := desc.AtomOffsets[li]
 				atomEnd := desc.AtomOffsets[li+1]
@@ -163,10 +172,16 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 					break
 				}
 			}
+			if sourceLayer < 0 {
+				return DAGCircuitConfig{}, fmt.Errorf("layer %d: atom %d has no source layer", i, globalAtomIdx)
+			}
 
 			// Get point template
 			ptStart := desc.PtOffsets[globalAtomIdx]
 			ptEnd := desc.PtOffsets[globalAtomIdx+1]
+			if ptEnd < ptStart {
+				return DAGCircuitConfig{}, fmt.Errorf("atom %d: negative point length %d", globalAtomIdx, ptEnd-ptStart)
+			}
 			pt := make([]int, ptEnd-ptStart)
 			for j := 0; j < len(pt); j++ {
 				pt[j] = desc.PtData[ptStart+j]
@@ -196,6 +211,9 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 			globalAtom := desc.IncomingAtomIdx[inStart+k]
 			ptStart := desc.PtOffsets[globalAtom]
 			ptEnd := desc.PtOffsets[globalAtom+1]
+			if ptEnd < ptStart {
+				return DAGCircuitConfig{}, fmt.Errorf("atom %d: negative point length %d", globalAtom, ptEnd-ptStart)
+			}
 			pubClaimNumVars[pubIdx] = ptEnd - ptStart
 			pubIdx++
 		}
@@ -228,7 +246,7 @@ func dagConfigFromWitness(w *DAGWitnessJSON) DAGCircuitConfig {
 		PubClaimNumVars:      pubClaimNumVars,
 		PointTemplates:       pointTemplates,
 		PointTemplateSources: pointTemplateSources,
-	}
+	}, nil
 }
 
 // buildDAGAssignment constructs a DAG circuit assignment from parsed witness JSON.
@@ -332,6 +350,10 @@ func buildDAGAssignment(config DAGCircuitConfig, w *DAGWitnessJSON) (*DAGWrapper
 		assignment.RlcBeta[i] = bp.parse(w.PublicOutputs.RlcBetas[i])
 		assignment.ZDotJStar[i] = bp.parse(w.PublicOutputs.ZDotJStars[i])
 	}
+	if len(w.PublicOutputs.LTensorFlat) != len(assignment.LTensorFlat) {
+		return nil, fmt.Errorf("l_tensor_flat has %d entries, the circuit expects %d",
+			len(w.PublicOutputs.LTensorFlat), len(assignment.LTensorFlat))
+	}
 	for i := range w.PublicOutputs.LTensorFlat {
 		assignment.LTensorFlat[i] = bp.parse(w.PublicOutputs.LTensorFlat[i])
 	}
@@ -358,12 +380,15 @@ func buildDAGAssignment(config DAGCircuitConfig, w *DAGWitnessJSON) (*DAGWrapper
 		inEnd := desc.IncomingOffsets[targetIdx+1]
 		for k := 0; k < inEnd-inStart && pubIdx < config.NumPublicClaims; k++ {
 			globalAtom := desc.IncomingAtomIdx[inStart+k]
-			source := 0
+			source := -1
 			for li := 0; li < nLayers; li++ {
 				if globalAtom >= desc.AtomOffsets[li] && globalAtom < desc.AtomOffsets[li+1] {
 					source = li
 					break
 				}
+			}
+			if source < 0 {
+				return nil, fmt.Errorf("public claim %d: atom %d has no source layer", pubIdx, globalAtom)
 			}
 			ptStart := desc.PtOffsets[globalAtom]
 			ptEnd := desc.PtOffsets[globalAtom+1]
@@ -419,7 +444,11 @@ func cmdDAGProveJSON() {
 		os.Exit(1)
 	}
 
-	config := dagConfigFromWitness(&w)
+	config, err := dagConfigFromWitness(&w)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error in DAG witness JSON: %v\n", err)
+		os.Exit(1)
+	}
 	fmt.Fprintf(os.Stderr, "DAG config: %d compute layers, %d input groups, %d public claims\n",
 		config.NumComputeLayers, config.NumInputGroups, config.NumPublicClaims)
 
@@ -575,7 +604,11 @@ func cmdDAGInfo() {
 		os.Exit(1)
 	}
 
-	config := dagConfigFromWitness(&w)
+	config, err := dagConfigFromWitness(&w)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error in DAG witness JSON: %v\n", err)
+		os.Exit(1)
+	}
 	fmt.Fprintf(os.Stderr, "Compiling DAG circuit (%d layers, %d input groups)...\n",
 		config.NumComputeLayers, config.NumInputGroups)
 

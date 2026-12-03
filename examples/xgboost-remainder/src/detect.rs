@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn test_detect_sample_model_file() {
-        // The file the README, the Dockerfile and scripts/remainder-e2e.sh use.
+        // The model file the README, the docs and the Dockerfile use.
         let json = crate_file("sample_model.json");
         assert_eq!(detect_model_format(&json).unwrap(), FORMAT_XGBOOST);
     }

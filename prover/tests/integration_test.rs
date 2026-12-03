@@ -478,6 +478,8 @@ fn test_printed_error_of_a_failed_command_omits_the_rpc_url_path() {
     // Port 1 on localhost refuses the connection.
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_world-zk-prover"))
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .args(["status", "--rpc-url", "http://127.0.0.1:1/v2/SECRETKEY"])
         .args([
             "--engine-address",
@@ -513,6 +515,8 @@ fn test_config_parse_error_does_not_quote_the_file() {
 
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_world-zk-prover"))
             .env_clear()
+            // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .args(["config", "--validate"])
             .arg(&config)
             .current_dir(dir.path())
@@ -534,6 +538,8 @@ fn test_validate_exit_status_follows_the_url_check() {
     let validate = |url: &str| {
         std::process::Command::new(env!("CARGO_BIN_EXE_world-zk-prover"))
             .env_clear()
+            // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
             .args(["validate", "--url", url])
             .current_dir(std::env::temp_dir())
             .output()
@@ -591,6 +597,8 @@ fn run_command(
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_world-zk-prover"));
     command
         .env_clear()
+        // Keep a coverage build writing its profile where cargo-llvm-cov expects.
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .env("RUST_LOG", "info")
         .args(["run", "--ws-url", "none", "--rpc-url", rpc_url])
         .args(["--private-key", &format!("0x{}", "11".repeat(32))])

@@ -66,15 +66,16 @@ transactions.
 
 | Operation                          | Target     | Measured            |
 |------------------------------------|------------|---------------------|
-| DAG batch start                    | < 30M gas  | ~17.5M gas          |
-| DAG batch continue (per step)      | < 30M gas  | 13-28M gas          |
-| DAG batch finalize (per step)      | < 30M gas  | 9-22M gas           |
+| DAG batch start                    | < 30M gas  | 8.6M gas            |
+| DAG batch continue (per step)      | < 30M gas  | 15.9-27.2M gas      |
+| DAG batch finalize (per step)      | < 30M gas  | 14.7-27.7M gas      |
 | TEE submit + finalize (happy path) | < 500K gas | ~310K gas           |
 | Single-tx GKR direct verify        | N/A        | ~213M gas (batched) |
 | Groth16 (gnark) verification       | < 500K gas | ~250K gas           |
 
 **Scope:** Gas consumed by a single transaction call. Each DAG batch step must
-independently stay under 30M.
+independently stay under 30M. The DAG batch figures are gasUsed of real
+transactions on Anvil for the phase1a fixture (88 layers, `LAYERS_PER_BATCH = 6`).
 
 **How to measure:**
 ```bash

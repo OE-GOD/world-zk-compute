@@ -81,13 +81,15 @@ contract RiscZeroVerifierRouter is IRiscZeroVerifier {
         VerifierInfo storage info = verifiers[selector];
         address verifier = info.verifier;
 
-        // Fall back to default if not found
+        // A registered but removed selector is refused, never routed to the default
+        if (verifier != address(0) && !info.active) revert VerifierNotActive();
+
+        // Fall back to default if not registered
         if (verifier == address(0)) {
             verifier = defaultVerifier;
         }
 
         if (verifier == address(0)) revert NoVerifierFound();
-        if (!info.active && verifier != defaultVerifier) revert VerifierNotActive();
 
         // Call the verifier
         try IRiscZeroVerifier(verifier).verify(seal, imageId, journalDigest) {
@@ -108,12 +110,13 @@ contract RiscZeroVerifierRouter is IRiscZeroVerifier {
         VerifierInfo storage info = verifiers[selector];
         address verifier = info.verifier;
 
+        if (verifier != address(0) && !info.active) revert VerifierNotActive();
+
         if (verifier == address(0)) {
             verifier = defaultVerifier;
         }
 
         if (verifier == address(0)) revert NoVerifierFound();
-        if (!info.active && verifier != defaultVerifier) revert VerifierNotActive();
 
         try IRiscZeroVerifier(verifier).verifyIntegrity(receipt) {
         // Verification succeeded
@@ -174,8 +177,11 @@ contract RiscZeroVerifierRouter is IRiscZeroVerifier {
         return selectors;
     }
 
-    /// @notice Check if a selector has an active verifier
+    /// @notice Check if verify would route this selector to a verifier
+    /// @dev Mirrors verify: a removed selector has none, even with a default set
     function hasVerifier(bytes4 selector) external view returns (bool) {
-        return verifiers[selector].active || defaultVerifier != address(0);
+        VerifierInfo storage info = verifiers[selector];
+        if (info.verifier != address(0)) return info.active;
+        return defaultVerifier != address(0);
     }
 }

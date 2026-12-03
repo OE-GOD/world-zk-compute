@@ -10,6 +10,7 @@ target/
 contracts/out/
 contracts/cache/
 contracts/.gas-snapshot-new
+contracts/out-slither/
 
 # Node
 node_modules/
@@ -115,3 +116,7 @@ registry_signing_key.hex
 # Python virtual environments
 .venv/
 venv/
+# Output of `make docs` (pdoc); the tracked files here are Sphinx sources
+sdk/python/docs/*.html
+sdk/python/docs/search.js
+sdk/python/docs/worldzk/

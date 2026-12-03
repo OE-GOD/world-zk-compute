@@ -26,6 +26,13 @@ const RETRY_DELAYS: Partial<Record<ErrorCode, number>> = {
 };
 
 /**
+ * Upper bound on a retry delay. A server's `retry` / `retry_after_seconds`
+ * hint is capped here (the longest default delay above), so a server cannot
+ * hold a call for longer, and a huge hint cannot overflow `setTimeout`.
+ */
+const MAX_RETRY_DELAY_MS = 60000;
+
+/**
  * Error code for an error body without a `code`, chosen by HTTP status so
  * the error gets the class and retry behaviour the SDK gives that code.
  * A gateway's 502 or 504 means the upstream failed or timed out, so they map
@@ -105,7 +112,7 @@ export class ApiError extends WorldZKError {
    * WZK-2000), so the caller gets the real status and message and transient
    * failures are still retried. Without a structured `retry`, a finite,
    * positive `retry_after_seconds` becomes the retry delay; any other value
-   * leaves the code's default delay.
+   * leaves the code's default delay. `retryDelayMs` caps either hint at 60 s.
    */
   static fromResponse(
     data:
@@ -170,7 +177,7 @@ export class ApiError extends WorldZKError {
    */
   get retryDelayMs(): number | undefined {
     if (this.retry?.retryAfterMs) {
-      return this.retry.retryAfterMs;
+      return Math.min(this.retry.retryAfterMs, MAX_RETRY_DELAY_MS);
     }
     return RETRY_DELAYS[this.code as ErrorCode] ?? (this.isRetryable ? 1000 : undefined);
   }

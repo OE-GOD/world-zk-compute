@@ -240,4 +240,58 @@ mod tests {
             .collect();
         assert_eq!(*events.lock().unwrap(), expected);
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// Whatever mix of accepted and refused sends runs, concurrently,
+            /// the accepted transactions get the nonces from the chain's
+            /// pending count upwards with no gap and no repeat, and the
+            /// manager's next nonce follows the last of them.
+            #[test]
+            fn prop_accepted_sends_get_contiguous_nonces(
+                start in 0u64..1000,
+                accepted in prop::collection::vec(any::<bool>(), 1..16),
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (mut used, current) = runtime.block_on(async {
+                    let node = MockNode::start(MockChain {
+                        mined_count: start,
+                        pending_count: start,
+                        ..Default::default()
+                    })
+                    .await;
+                    let node = &node;
+                    let sends = accepted.iter().map(|accept| {
+                        node.nonce_manager.send(move |nonce| async move {
+                            // The node takes the transaction: its pending
+                            // count goes up
+                            tokio::task::yield_now().await;
+                            if *accept {
+                                node.chain().pending_count += 1;
+                                Ok(nonce)
+                            } else {
+                                Err(nonce)
+                            }
+                        })
+                    });
+                    let results = futures::future::join_all(sends).await;
+                    let used: Vec<u64> = results.into_iter().filter_map(Result::ok).collect();
+                    (used, node.nonce_manager.current().await)
+                });
+                used.sort_unstable();
+                let count = accepted.iter().filter(|a| **a).count() as u64;
+                let want: Vec<u64> = (start..start + count).collect();
+                prop_assert_eq!(used, want);
+                prop_assert_eq!(current, start + count);
+            }
+        }
+    }
 }

@@ -43,9 +43,9 @@ func smallDAGConfig() DAGCircuitConfig {
 		// Layer 1, claim 0: layer 0 bindings [B(0), B(1), F(0)]
 		// Layer 2, claim 0: layer 1 bindings [B(0)]
 		PointTemplates: [][][]int{
-			{{0, 1}, {0, 1}},                // Layer 0: 2 claims from output
-			{{0, 1, FIXED_REF_BASE}},        // Layer 1: 1 claim from layer 0
-			{{0}},                            // Layer 2: 1 claim from layer 1
+			{{0, 1}, {0, 1}},         // Layer 0: 2 claims from output
+			{{0, 1, FIXED_REF_BASE}}, // Layer 1: 1 claim from layer 0
+			{{0}},                    // Layer 2: 1 claim from layer 1
 		},
 		PointTemplateSources: [][]int{
 			{-1, -1}, // output challenges

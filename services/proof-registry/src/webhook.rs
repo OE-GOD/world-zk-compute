@@ -6,7 +6,8 @@
 //! ## Configuration
 //!
 //! Webhooks are registered via `POST /webhooks` with a callback URL.
-//! Each webhook receives JSON payloads for proof events.
+//! Each webhook receives JSON payloads for proof events. Which URLs are
+//! accepted, and how they are sent to, is set in [`crate::outbound`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ pub struct WebhookEvent {
 pub struct WebhookStore {
     hooks: RwLock<HashMap<String, Webhook>>,
     client: reqwest::Client,
+    allow_private: bool,
 }
 
 impl Default for WebhookStore {
@@ -58,14 +60,23 @@ impl Default for WebhookStore {
 }
 
 impl WebhookStore {
+    /// A store that refuses local, private and reserved targets.
     pub fn new() -> Self {
+        Self::with_policy(false)
+    }
+
+    /// A store that allows local and private targets when `allow_private`.
+    pub fn with_policy(allow_private: bool) -> Self {
         Self {
             hooks: RwLock::new(HashMap::new()),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_default(),
+            client: crate::outbound::client(allow_private),
+            allow_private,
         }
+    }
+
+    /// Check a URL against this store's target policy.
+    pub fn check_url(&self, url: &str) -> Result<(), String> {
+        crate::outbound::check_url(url, self.allow_private).map(|_| ())
     }
 
     /// Register a new webhook. Returns the webhook ID.
@@ -120,12 +131,13 @@ impl WebhookStore {
 
         let client = self.client.clone();
         let event = Arc::new(event);
+        let allow_private = self.allow_private;
 
         for hook in hooks {
             let client = client.clone();
             let event = event.clone();
             tokio::spawn(async move {
-                deliver_with_retry(&client, &hook.url, &event, MAX_RETRIES).await;
+                deliver_with_retry(&client, &hook.url, &event, MAX_RETRIES, allow_private).await;
             });
         }
     }
@@ -137,10 +149,15 @@ async fn deliver_with_retry(
     url: &str,
     event: &WebhookEvent,
     max_retries: u32,
+    allow_private: bool,
 ) {
     let mut delay = BASE_RETRY_DELAY_MS;
 
     for attempt in 0..=max_retries {
+        if let Err(reason) = crate::outbound::check_url(url, allow_private) {
+            tracing::warn!(url = %url, reason = %reason, "Webhook not sent: target refused");
+            return;
+        }
         match client.post(url).json(event).send().await {
             Ok(resp) if resp.status().is_success() => {
                 tracing::debug!(
@@ -224,6 +241,25 @@ mod tests {
         store.register("https://a.com/hook", vec![]);
         store.register("https://b.com/hook", vec!["proof.verified".into()]);
         assert_eq!(store.list().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_delivery_rechecks_the_target() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let event = WebhookEvent {
+            event: "proof.submitted".into(),
+            proof_id: "abc-123".into(),
+            timestamp: 1700000000,
+            data: None,
+        };
+        let url = format!("http://127.0.0.1:{port}/hook");
+        // The client allows private targets, so only the check before the
+        // attempt keeps the request from being sent.
+        let client = crate::outbound::client(true);
+        deliver_with_retry(&client, &url, &event, 0, false).await;
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "the webhook was sent");
     }
 
     #[test]

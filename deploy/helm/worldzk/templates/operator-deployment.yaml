@@ -22,9 +22,11 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- /* The operator is the only component that serves Prometheus text
+             metrics (GET /metrics on operator.port); these keys win over any
+             same-named keys in the global podAnnotations. */}}
+        {{- $promAnnotations := dict "prometheus.io/scrape" "true" "prometheus.io/port" (toString .Values.operator.port) "prometheus.io/path" "/metrics" }}
+        {{- toYaml (merge $promAnnotations (deepCopy (.Values.podAnnotations | default dict))) | nindent 8 }}
       labels:
         {{- include "worldzk.operator.labels" . | nindent 8 }}
     spec:
@@ -61,6 +63,12 @@ spec:
               value: {{ .Values.operator.port | quote }}
             - name: METRICS_BIND_ADDR
               value: "0.0.0.0"
+            # Crash-recovery state (last polled block, open challenges). The
+            # default ./operator-state.json is on the read-only root filesystem,
+            # so point it at a writable volume. emptyDir survives container
+            # restarts but not pod replacement; use a PVC to survive that.
+            - name: STATE_FILE
+              value: /app/state/operator-state.json
             {{- range $key, $value := .Values.operator.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -80,12 +88,16 @@ spec:
           volumeMounts:
             - name: proof-storage
               mountPath: /app/proofs
+            - name: state
+              mountPath: /app/state
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: proof-storage
           emptyDir:
             sizeLimit: {{ .Values.operator.proofStorageSizeLimit }}
+        - name: state
+          emptyDir: {}
         - name: tmp
           emptyDir: {}
       {{- with .Values.nodeSelector }}
