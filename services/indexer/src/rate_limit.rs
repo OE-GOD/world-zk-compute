@@ -773,4 +773,123 @@ mod tests {
         assert_eq!(info.remaining, 0);
         assert_eq!(info.limit, 10);
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::net::Ipv6Addr;
+
+        const TRUSTED: &str = "10.0.0.0/8,fd00::/8";
+
+        fn trusted_ip() -> impl Strategy<Value = IpAddr> {
+            prop_oneof![
+                any::<u32>()
+                    .prop_map(|h| IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | (h & 0x00ff_ffff)))),
+                any::<u128>().prop_map(|h| IpAddr::V6(Ipv6Addr::from((0xfd << 120) | (h >> 8)))),
+            ]
+        }
+
+        fn untrusted_ip() -> impl Strategy<Value = IpAddr> {
+            let trusted = TrustedProxyConfig::from_env_str(TRUSTED);
+            prop_oneof![
+                any::<u32>().prop_map(|v| IpAddr::V4(Ipv4Addr::from(v))),
+                any::<u128>().prop_map(|v| IpAddr::V6(Ipv6Addr::from(v))),
+            ]
+            .prop_filter("not a trusted proxy", move |ip| !trusted.is_trusted(*ip))
+        }
+
+        /// What a client may write in front of its own entry: addresses
+        /// (also of trusted proxies) or text that is not an address.
+        fn client_written_entry() -> impl Strategy<Value = String> {
+            prop_oneof![
+                untrusted_ip().prop_map(|ip| ip.to_string()),
+                trusted_ip().prop_map(|ip| ip.to_string()),
+                "[a-z0-9.:_ -]{0,16}",
+            ]
+        }
+
+        /// X-Forwarded-For as received from a chain of trusted proxies:
+        /// client-written entries, the address the first proxy saw, then the
+        /// addresses of the proxies between, split over one to three lines.
+        fn forwarded(
+        ) -> impl Strategy<Value = (Vec<String>, IpAddr, Vec<IpAddr>, usize, Option<String>)>
+        {
+            (
+                prop::collection::vec(client_written_entry(), 0..4),
+                untrusted_ip(),
+                prop::collection::vec(trusted_ip(), 0..3),
+                1usize..4,
+                prop::option::of(prop_oneof![
+                    untrusted_ip().prop_map(|ip| ip.to_string()),
+                    "[ -~]{0,20}",
+                ]),
+            )
+        }
+
+        fn headers_for(
+            prefix: &[String],
+            client: IpAddr,
+            proxies: &[IpAddr],
+            lines: usize,
+            real_ip: Option<&str>,
+        ) -> HeaderMap {
+            let mut entries: Vec<String> = prefix.to_vec();
+            entries.push(client.to_string());
+            entries.extend(proxies.iter().map(|p| p.to_string()));
+            // Split into `lines` header lines; the client's entry and those
+            // after it are each whole entries.
+            let per_line = entries.len().div_ceil(lines).max(1);
+            let mut headers = HeaderMap::new();
+            for chunk in entries.chunks(per_line) {
+                headers.append(
+                    "x-forwarded-for",
+                    HeaderValue::from_str(&chunk.join(", ")).unwrap(),
+                );
+            }
+            if let Some(v) = real_ip.and_then(|v| HeaderValue::from_str(v).ok()) {
+                headers.insert("x-real-ip", v);
+            }
+            headers
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// Behind trusted proxies, a client is counted under the
+            /// right-most X-Forwarded-For entry that is not a trusted proxy,
+            /// whatever it wrote to the left of it and whatever X-Real-IP
+            /// says. From any other peer the headers are ignored.
+            #[test]
+            fn prop_client_ip_is_the_right_most_untrusted_entry(
+                (prefix, client, proxies, lines, real_ip) in forwarded(),
+                proxy in trusted_ip(),
+                other_peer in untrusted_ip(),
+            ) {
+                let trusted = TrustedProxyConfig::from_env_str(TRUSTED);
+                let headers = headers_for(&prefix, client, &proxies, lines, real_ip.as_deref());
+                prop_assert_eq!(client_ip(Some(proxy), &headers, &trusted), client);
+                prop_assert_eq!(client_ip(Some(other_peer), &headers, &trusted), other_peer);
+            }
+
+            /// Without X-Forwarded-For a request counts under its peer, also
+            /// when a trusted proxy passes on an X-Real-IP header.
+            #[test]
+            fn prop_x_real_ip_never_chooses_the_bucket(
+                real_ip in prop_oneof![
+                    untrusted_ip().prop_map(|ip| ip.to_string()),
+                    "[ -~]{0,20}",
+                ],
+                proxy in trusted_ip(),
+            ) {
+                let trusted = TrustedProxyConfig::from_env_str(TRUSTED);
+                let mut headers = HeaderMap::new();
+                if let Ok(v) = HeaderValue::from_str(&real_ip) {
+                    headers.insert("x-real-ip", v);
+                }
+                prop_assert_eq!(client_ip(Some(proxy), &headers, &trusted), proxy);
+            }
+        }
+    }
 }

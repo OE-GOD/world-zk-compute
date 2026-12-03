@@ -1631,4 +1631,119 @@ mod tests {
         assert_eq!(broadcaster.max_per_ip(), DEFAULT_MAX_WS_PER_IP);
         assert_eq!(DEFAULT_MAX_WS_PER_IP, 5);
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::VecDeque;
+
+        /// One step of a connection: an event is broadcast (of type A or B),
+        /// the connection reads its next queued live event, or the client
+        /// subscribes with a filter (all, only A, only B) and maybe a cursor.
+        #[derive(Debug, Clone)]
+        enum Op {
+            Broadcast(bool),
+            ReadLive,
+            Subscribe {
+                only: Option<bool>,
+                since: Option<u64>,
+            },
+        }
+
+        fn op() -> impl Strategy<Value = Op> {
+            prop_oneof![
+                3 => any::<bool>().prop_map(Op::Broadcast),
+                3 => Just(Op::ReadLive),
+                2 => (
+                    prop::option::of(any::<bool>()),
+                    prop::option::of(prop_oneof![0u64..40, Just(u64::MAX)]),
+                )
+                    .prop_map(|(only, since)| Op::Subscribe { only, since }),
+            ]
+        }
+
+        fn passes(only: Option<bool>, is_a: bool) -> bool {
+            only.is_none_or(|a| a == is_a)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// Run a connection the way handle_ws_connection drives Dedup: a
+            /// replay buffer of `buffer` events, a live queue that drops its
+            /// oldest events past `channel` (rounded up to a power of two),
+            /// replays on every subscribe with a cursor. The expected
+            /// deliveries come from a model kept apart from Dedup: the ids
+            /// sent so far, and the set of ids the client said it has (on a
+            /// subscribe with `since`, every id assigned so far that is at
+            /// most `since`; ids assigned later are never in it). Then:
+            /// - no event is sent twice;
+            /// - no live event the client said it has is sent;
+            /// - an event not yet sent that passes the current filter (and,
+            ///   live, is not one the client said it has) is sent.
+            #[test]
+            fn prop_dedup_sends_each_event_at_most_once_and_misses_none(
+                buffer in 1usize..6,
+                channel in 1usize..6,
+                ops in prop::collection::vec(op(), 0..60),
+            ) {
+                let channel = channel.next_power_of_two();
+                let mut dedup = Dedup::new(buffer + channel);
+                let mut next_id = 1u64;
+                let mut replay: VecDeque<(u64, bool)> = VecDeque::new();
+                let mut live: VecDeque<(u64, bool)> = VecDeque::new();
+                let mut only: Option<bool> = None;
+                let mut has: std::collections::BTreeSet<u64> = Default::default();
+                let mut sent: Vec<u64> = Vec::new();
+
+                let ops = ops.into_iter().chain(std::iter::repeat_n(Op::ReadLive, channel));
+                for op in ops {
+                    match op {
+                        Op::Broadcast(is_a) => {
+                            if replay.len() == buffer {
+                                replay.pop_front();
+                            }
+                            replay.push_back((next_id, is_a));
+                            if live.len() == channel {
+                                live.pop_front();
+                            }
+                            live.push_back((next_id, is_a));
+                            next_id += 1;
+                        }
+                        Op::ReadLive => {
+                            let Some((id, is_a)) = live.pop_front() else { continue };
+                            let wanted = passes(only, is_a) && !has.contains(&id) && !sent.contains(&id);
+                            if dedup.skip_live(id) || !passes(only, is_a) {
+                                prop_assert!(!wanted, "live event {} not sent", id);
+                                continue;
+                            }
+                            prop_assert!(!sent.contains(&id), "event {} sent twice", id);
+                            prop_assert!(!has.contains(&id), "live event {} sent, but the client has it", id);
+                            sent.push(id);
+                            dedup.record_sent(id);
+                        }
+                        Op::Subscribe { only: new_only, since } => {
+                            only = new_only;
+                            let Some(since) = since else { continue };
+                            let newest = next_id - 1;
+                            has = (1..next_id).filter(|id| *id <= since).collect();
+                            dedup.start_replay(since, newest);
+                            for &(id, is_a) in replay.iter().filter(|(id, _)| *id > since) {
+                                let wanted = passes(only, is_a) && !sent.contains(&id);
+                                if dedup.skip_replayed(id) || !passes(only, is_a) {
+                                    prop_assert!(!wanted, "replayed event {} not sent", id);
+                                    continue;
+                                }
+                                prop_assert!(!sent.contains(&id), "event {} sent twice", id);
+                                sent.push(id);
+                                dedup.record_sent(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
