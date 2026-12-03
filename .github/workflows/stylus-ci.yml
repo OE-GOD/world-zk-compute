@@ -101,7 +101,7 @@ jobs:
           echo "Brotli size OK ($BROTLI_OPT <= $STYLUS_BROTLI_LIMIT)"
 
       - name: Install cargo-stylus
-        run: cargo install cargo-stylus --locked
+        run: cargo install cargo-stylus --version 0.10.10 --locked
 
       - name: Run cargo stylus check
         working-directory: contracts/stylus/gkr-verifier
