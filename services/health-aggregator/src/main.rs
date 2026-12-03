@@ -287,6 +287,15 @@ mod tests {
         assert_eq!(status.overall, "unknown");
     }
 
+    /// A local address nothing listens on: a port the OS gave out, closed
+    /// again before it is returned.
+    fn closed_local_port() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr.to_string()
+    }
+
     #[tokio::test]
     async fn test_failed_check_does_not_leak_url_or_error_text() {
         // /status is unauthenticated; it must not show the
@@ -295,12 +304,11 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let status = check_service(
-            &client,
-            "operator",
-            "http://admin:s3cret@127.0.0.1:1/internal?key=k3y",
-        )
-        .await;
+        let url = format!(
+            "http://admin:s3cret@{}/internal?key=k3y",
+            closed_local_port()
+        );
+        let status = check_service(&client, "operator", &url).await;
         assert!(!status.healthy);
         let json = serde_json::to_string(&status).unwrap();
         for leak in ["s3cret", "k3y", "127.0.0.1", "internal", "http"] {
@@ -328,5 +336,139 @@ mod tests {
     fn test_parse_single() {
         let services = parse_services("verifier=http://localhost:3000");
         assert_eq!(services.len(), 1);
+    }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use axum::response::IntoResponse;
+        use proptest::prelude::*;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Reference: the civil date of a day count since 1970-01-01, by
+        /// walking years and months.
+        fn civil_from_days(mut days: u64) -> (u64, u64, u64) {
+            let leap =
+                |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+            let mut year = 1970;
+            loop {
+                let len = if leap(year) { 366 } else { 365 };
+                if days < len {
+                    break;
+                }
+                days -= len;
+                year += 1;
+            }
+            let month_lengths = [
+                31,
+                if leap(year) { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            let mut month = 1;
+            for len in month_lengths {
+                if days < len {
+                    break;
+                }
+                days -= len;
+                month += 1;
+            }
+            (year, month, days + 1)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// /health answers 200 exactly when at least one service has been
+            /// checked and every one is healthy, and /status names the same
+            /// state: unknown, healthy, degraded or unhealthy.
+            #[test]
+            fn prop_health_is_200_iff_every_checked_service_is_healthy(
+                flags in prop::collection::vec(any::<bool>(), 0..8),
+            ) {
+                let (code, status) = runtime().block_on(async {
+                    let resp = health_handler(State(store_with(&flags))).await.into_response();
+                    let Json(status) = status_handler(State(store_with(&flags))).await;
+                    (resp.status(), status)
+                });
+                let healthy = flags.iter().filter(|h| **h).count();
+                let all = !flags.is_empty() && healthy == flags.len();
+                prop_assert_eq!(code == StatusCode::OK, all, "{:?}", flags);
+                prop_assert_eq!(code == StatusCode::SERVICE_UNAVAILABLE, !all, "{:?}", flags);
+                let expected = if flags.is_empty() {
+                    "unknown"
+                } else if all {
+                    "healthy"
+                } else if healthy > 0 {
+                    "degraded"
+                } else {
+                    "unhealthy"
+                };
+                prop_assert_eq!(status.overall.as_str(), expected, "{:?}", flags);
+                prop_assert_eq!(status.healthy_count, healthy);
+                prop_assert_eq!(status.total_count, flags.len());
+            }
+
+            /// Every time up to the end of the year 9999 is written as the
+            /// RFC 3339 UTC timestamp of the same instant.
+            #[test]
+            fn prop_rfc3339_utc_names_the_same_instant(secs in 0u64..253_402_300_800) {
+                let text = rfc3339_utc(secs);
+                let (y, mo, d) = civil_from_days(secs / 86_400);
+                let rem = secs % 86_400;
+                let expected = format!(
+                    "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z",
+                    rem / 3600,
+                    rem % 3600 / 60,
+                    rem % 60
+                );
+                prop_assert_eq!(text, expected, "secs={}", secs);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// A failed check shows the service name and a short reason only:
+            /// no credential, host, path or query of the configured URL.
+            #[test]
+            fn prop_failed_check_shows_no_part_of_the_url(
+                user in "[a-z]{6,12}",
+                password in "[A-Za-z0-9]{12,20}",
+                path_part in "[a-z]{8,16}",
+                key in "[A-Za-z0-9]{12,20}",
+            ) {
+                let authority = closed_local_port();
+                let url = format!("http://{user}:{password}@{authority}/{path_part}?key={key}");
+                let json = runtime().block_on(async {
+                    let client = reqwest::Client::builder()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap();
+                    let status = check_service(&client, "operator", &url).await;
+                    assert!(!status.healthy);
+                    serde_json::to_string(&status).unwrap()
+                });
+                for part in [&user, &password, &path_part, &key] {
+                    prop_assert!(!json.contains(part.as_str()), "{} in {}", part, json);
+                }
+                prop_assert!(!json.contains("127.0.0.1"), "{}", json);
+            }
+        }
     }
 }

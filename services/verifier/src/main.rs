@@ -2055,4 +2055,79 @@ mod tests {
         let Json(response) = health(State(store)).await;
         assert_eq!(response.circuits_loaded, 1);
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            /// With open access, a request is served whatever X-API-Key it
+            /// carries up to MAX_API_KEY_LEN bytes, and refused above it (the
+            /// rate limiter would keep a bucket named after the header).
+            #[test]
+            fn prop_open_access_refuses_exactly_the_overlong_keys(
+                key in prop_oneof![
+                    "[!-~]{1,64}",
+                    "[!-~]{240,270}",
+                    "[!-~]{257,600}",
+                ],
+            ) {
+                let status = runtime().block_on(async {
+                    let req = Request::get("/circuits")
+                        .header("x-api-key", key.as_str())
+                        .body(Body::empty())
+                        .unwrap();
+                    build_app_with_auth(vec![]).oneshot(req).await.unwrap().status()
+                });
+                let expected = if key.len() > auth::MAX_API_KEY_LEN {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::OK
+                };
+                prop_assert_eq!(status, expected, "key of {} bytes", key.len());
+            }
+
+            /// /onboard accepts a name of up to MAX_TENANT_NAME_CHARS
+            /// characters (not bytes) and refuses a longer one.
+            #[test]
+            fn prop_onboard_name_bound_counts_characters(
+                name in prop_oneof![
+                    "[a-zA-Zé日]{1,40}",
+                    "[a-zA-Zé日]{120,136}",
+                    "[a-zA-Zé日]{129,300}",
+                ],
+            ) {
+                let status = runtime().block_on(async {
+                    let body = serde_json::json!({ "name": name, "email": "dev@example.com" });
+                    let req = Request::post("/onboard")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap();
+                    build_app_with_admin("admin-secret")
+                        .oneshot(req)
+                        .await
+                        .unwrap()
+                        .status()
+                });
+                let chars = name.chars().count();
+                let expected = if chars > MAX_TENANT_NAME_CHARS {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                };
+                prop_assert_eq!(status, expected, "name of {} characters", chars);
+            }
+        }
+    }
 }

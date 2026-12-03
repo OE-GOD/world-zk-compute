@@ -618,16 +618,36 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    /// The server side of [`serve_once`].
+    struct ServedRequest(std::sync::mpsc::Receiver<String>);
+
+    impl ServedRequest {
+        /// The raw request the client sent. Panics, failing the test, if
+        /// none arrived within 30 seconds or the server thread failed, so a
+        /// command that never sends its request fails instead of hanging.
+        fn join(self) -> std::thread::Result<String> {
+            use std::sync::mpsc::RecvTimeoutError;
+            match self.0.recv_timeout(std::time::Duration::from_secs(30)) {
+                Ok(request) => Ok(request),
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!("no request reached the server within 30 s")
+                }
+                Err(RecvTimeoutError::Disconnected) => panic!("the server thread failed"),
+            }
+        }
+    }
+
     /// Serve one canned HTTP response on a local port and return the base URL
     /// plus a handle that yields the raw request the client sent.
-    fn serve_once(status_line: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+    fn serve_once(status_line: &str, body: &str) -> (String, ServedRequest) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let response = format!(
             "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
-        let handle = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 4096];
@@ -640,9 +660,9 @@ mod tests {
                 request.extend_from_slice(&buf[..n]);
             }
             stream.write_all(response.as_bytes()).unwrap();
-            String::from_utf8_lossy(&request).to_string()
+            let _ = tx.send(String::from_utf8_lossy(&request).to_string());
         });
-        (url, handle)
+        (url, ServedRequest(rx))
     }
 
     // Response bodies below were captured from the gateway, proof-registry and
@@ -851,5 +871,119 @@ mod tests {
             .join()
             .unwrap()
             .starts_with("GET /v1/models HTTP/1.1"));
+    }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Undo percent-encoding of a path segment.
+        fn percent_decode(segment: &str) -> String {
+            let bytes = segment.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                    out.push(u8::from_str_radix(hex, 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(256))]
+
+            /// Whatever the proof ID holds, the request goes to
+            /// {base}/v1/proofs/{id}/{action} with the ID as exactly one path
+            /// segment that decodes back to the ID; "." and ".." are refused.
+            #[test]
+            fn prop_proof_url_puts_the_id_in_one_segment(
+                id in prop_oneof![
+                    "[ -~]{1,24}",
+                    "\\PC{1,12}",
+                    Just(".".to_string()),
+                    Just("..".to_string()),
+                ],
+                base in prop::sample::select(vec![
+                    ("http://127.0.0.1:8080", 0usize),
+                    ("http://127.0.0.1:8080/", 0),
+                    ("http://gateway.example/api", 1),
+                    ("http://gateway.example/api/", 1),
+                ]),
+                action in prop::sample::select(vec!["verify", "receipt"]),
+            ) {
+                let (base, prefix_segments) = base;
+                let result = proof_url(base, &id, action);
+                if id == "." || id == ".." {
+                    prop_assert!(result.is_err(), "{:?} accepted", id);
+                    return Ok(());
+                }
+                let url = result.unwrap();
+                let segments: Vec<&str> = url.path_segments().unwrap().collect();
+                prop_assert_eq!(segments.len(), prefix_segments + 4, "{}", url);
+                let tail = &segments[prefix_segments..];
+                prop_assert_eq!(tail[0], "v1");
+                prop_assert_eq!(tail[1], "proofs");
+                prop_assert_eq!(percent_decode(tail[2]), id.clone(), "{}", url);
+                prop_assert_eq!(tail[3], action);
+                prop_assert!(url.query().is_none() && url.fragment().is_none(), "{}", url);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// `health` succeeds exactly when the gateway reports "healthy";
+            /// the gateway answers 200 for every status.
+            #[test]
+            fn prop_health_succeeds_only_when_healthy(
+                status in prop_oneof![
+                    prop::sample::select(vec!["healthy", "degraded", "unhealthy", "unknown"])
+                        .prop_map(str::to_string),
+                    "[a-zA-Z]{0,10}",
+                ],
+                healthy in 0u32..4,
+                total in 0u32..4,
+            ) {
+                let body = format!(
+                    r#"{{"status":"{status}","services":[],"healthy_count":{healthy},"total_count":{total}}}"#
+                );
+                let (url, server) = serve_once("200 OK", &body);
+                let result = runtime().block_on(cmd_health(&reqwest::Client::new(), &url));
+                server.join().unwrap();
+                prop_assert_eq!(result.is_ok(), status == "healthy", "{}: {:?}", status, result);
+            }
+
+            /// `verify <id>` reports the `verified` flag the registry sent, so
+            /// the command exits non-zero for a proof that did not verify.
+            #[test]
+            fn prop_verify_by_id_reports_the_verified_flag(
+                verified in prop::option::of(any::<bool>()),
+                id in "[a-z0-9-]{8,16}",
+            ) {
+                let body = match verified {
+                    Some(v) => format!(r#"{{"proof_id":"{id}","verified":{v}}}"#),
+                    None => format!(r#"{{"proof_id":"{id}"}}"#),
+                };
+                let (url, server) = serve_once("200 OK", &body);
+                let result = runtime().block_on(cmd_verify(&reqwest::Client::new(), &url, &id));
+                server.join().unwrap();
+                prop_assert_eq!(result, Ok(verified == Some(true)));
+            }
+        }
     }
 }
