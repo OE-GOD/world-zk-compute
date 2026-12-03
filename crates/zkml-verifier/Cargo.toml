@@ -34,6 +34,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.10"
 
 [[bench]]
 name = "verify_bench"
