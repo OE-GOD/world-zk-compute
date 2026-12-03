@@ -624,4 +624,57 @@ mod tests {
             other => panic!("expected IoError, got {:?}", other),
         }
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Whitespace that can surround a pasted or file-read hash
+        fn padding() -> impl Strategy<Value = String> {
+            prop::collection::vec(prop::sample::select(vec![' ', '\t', '\n', '\r']), 0..4)
+                .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        proptest! {
+            /// The expected hash of a model is accepted however it is written:
+            /// any mix of letter case, a `0x` or `0X` prefix or none, and
+            /// whitespace around it. A hash that differs in any one hex digit
+            /// is a mismatch, written the same way.
+            #[test]
+            fn prop_expected_hash_accepted_in_any_spelling(
+                bytes in prop::collection::vec(any::<u8>(), 1..64),
+                prefix in prop::sample::select(vec!["", "0x", "0X"]),
+                upper in prop::collection::vec(any::<bool>(), 64),
+                before in padding(),
+                after in padding(),
+                flip in 0usize..64,
+            ) {
+                let hash = compute_model_hash(&bytes);
+                prop_assert_eq!(hash.len(), 64);
+                let spell = |hex: &str| -> String {
+                    let cased: String = hex
+                        .chars()
+                        .zip(&upper)
+                        .map(|(c, up)| if *up { c.to_ascii_uppercase() } else { c })
+                        .collect();
+                    format!("{before}{prefix}{cased}{after}")
+                };
+
+                let reg = make_registry(2);
+                prop_assert!(
+                    reg.load_model_from_bytes("m", "/m", &bytes, Some(&spell(&hash))).is_ok(),
+                    "{:?} was refused for {}", spell(&hash), hash
+                );
+
+                let mut wrong: Vec<char> = hash.chars().collect();
+                wrong[flip] = if wrong[flip] == '0' { '1' } else { '0' };
+                let wrong: String = wrong.into_iter().collect();
+                let mismatch = matches!(
+                    reg.load_model_from_bytes("w", "/w", &bytes, Some(&spell(&wrong))),
+                    Err(RegistryError::HashMismatch { .. })
+                );
+                prop_assert!(mismatch, "{:?} was not a mismatch", spell(&wrong));
+            }
+        }
+    }
 }
