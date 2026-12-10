@@ -27,7 +27,8 @@ env:
 jobs:
   build:
     name: Build & Validate WASM
-    runs-on: ubuntu-latest
+    # binaryen is not packaged for Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
       brotli_size: ${{ steps.sizes.outputs.brotli_size }}
@@ -95,7 +96,8 @@ jobs:
 
   deploy:
     name: Deploy to Arbitrum Sepolia
-    runs-on: ubuntu-latest
+    # binaryen is not packaged for Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: [build]
     if: ${{ !inputs.dry_run }}
@@ -191,7 +193,7 @@ jobs:
           echo "adapter_address=$ADAPTER_ADDRESS" >> "$GITHUB_OUTPUT"
           echo "RemainderVerifier deployed at: $ADAPTER_ADDRESS"
 
-      - name: Verification simulation (cast call)
+      - name: Verification simulation (eth_call)
         if: ${{ !inputs.skip_verify && !inputs.stylus_only }}
         env:
           REMAINDER_VERIFIER: ${{ steps.adapter_deploy.outputs.adapter_address }}
@@ -207,16 +209,12 @@ jobs:
             exit 0
           fi
 
-          PROOF_HEX=$(python3 -c "import json; print(json.load(open('$FIXTURE'))['proof_hex'])")
-          CIRCUIT_HASH=$(python3 -c "import json; print(json.load(open('$FIXTURE'))['circuit_hash_raw'])")
-          PUBLIC_INPUTS_HEX=$(python3 -c "import json; print(json.load(open('$FIXTURE'))['public_inputs_hex'])")
-          GENS_HEX=$(python3 -c "import json; print(json.load(open('$FIXTURE'))['gens_hex'])")
-
-          echo "Simulating verification via cast call..."
-          RESULT=$(cast call --rpc-url ${{ env.ARB_SEPOLIA_RPC }} \
-            "$REMAINDER_VERIFIER" \
-            "verifyDAGProofStylus(bytes,bytes32,bytes,bytes)(bool)" \
-            "$PROOF_HEX" "$CIRCUIT_HASH" "$PUBLIC_INPUTS_HEX" "$GENS_HEX" 2>&1) || {
+          # The proof is too long for a command-line argument on Linux, so the
+          # call is encoded and sent from the fixture file.
+          echo "Simulating verification via eth_call..."
+          RESULT=$(FIXTURE="$FIXTURE" RPC_URL="${{ env.ARB_SEPOLIA_RPC }}" \
+            SELECTOR="$(cast sig "verifyDAGProofStylus(bytes,bytes32,bytes,bytes)")" \
+            python3 scripts/stylus-verify-fixture-call.py 2>&1) || {
             echo "::warning::Verification simulation failed (may be RPC gas limit)"
             echo "$RESULT"
             exit 0

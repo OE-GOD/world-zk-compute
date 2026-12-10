@@ -8,6 +8,7 @@
 //! | `PROOF_DB_PATH` | Path to SQLite database file | `./proofs.db` |
 //! | `PROOF_STORAGE_DIR` | Directory for proof bundle JSON files | `./proof-store/` |
 //! | `REGISTRY_API_KEYS` | Comma-separated API keys (empty = no auth) | (none) |
+//! | `REGISTRY_WEBHOOK_ALLOW_PRIVATE` | `1`, `true` or `yes` lets webhooks target loopback, private and link-local addresses and local names (development, private networks); otherwise they are refused | (refused) |
 //! | `REGISTRY_SIGNING_KEY` | Hex-encoded secp256k1 private key for receipt signing | (key file) |
 //! | `REGISTRY_KEY_FILE` | Signing key file, used when `REGISTRY_SIGNING_KEY` is unset; a new key is generated and saved here if the file is missing or empty | `./registry_signing_key.hex` |
 //! | `TRANSPARENCY_DB_PATH` | Path to transparency log SQLite database | `./transparency.db` |
@@ -30,6 +31,7 @@
 
 pub mod compare;
 mod db;
+pub mod outbound;
 pub mod receipt;
 mod routes;
 #[cfg(feature = "s3")]
@@ -237,7 +239,9 @@ async fn main() {
         transparency_log: Mutex::new(tlog),
         signing_key,
         api_keys,
-        webhooks: webhook::WebhookStore::new(),
+        webhooks: webhook::WebhookStore::with_policy(outbound::flag_enabled(
+            env::var("REGISTRY_WEBHOOK_ALLOW_PRIVATE").ok().as_deref(),
+        )),
     });
 
     let app = build_app_with_state(state);

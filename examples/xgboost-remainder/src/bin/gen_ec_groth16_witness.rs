@@ -2432,4 +2432,132 @@ mod tests {
         // Clean up
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// Property tests: random claim groups and random EC op lists.
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            /// For any group of claims, entry j of rlc_l_tensor is the sum over claims of
+            /// coeff * eq(L-half, j), with eq written out from its definition: the
+            /// product over variables i of r_i * x_i + (1 - r_i) * (1 - x_i), where x_i
+            /// is bit (l_half_len - 1 - i) of j. So variable 0 is the most significant
+            /// bit of the row index (the MSB-first order of the verifier's
+            /// initialize_tensor), and every claim of the group counts.
+            #[test]
+            fn prop_rlc_l_tensor_is_the_sum_of_eq_tensors_of_every_claim(
+                seed: u64,
+                num_claims in 1usize..5,
+                l_half_len in 0usize..5,
+            ) {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let l_halves: Vec<Vec<Fr>> = (0..num_claims)
+                    .map(|_| (0..l_half_len).map(|_| Fr::random(&mut rng)).collect())
+                    .collect();
+                let coeffs: Vec<Fr> = (0..num_claims).map(|_| Fr::random(&mut rng)).collect();
+
+                let halves: Vec<&[Fr]> = l_halves.iter().map(|h| &h[..]).collect();
+                let combined = rlc_l_tensor(&halves, &coeffs, l_half_len);
+                prop_assert_eq!(combined.len(), 1usize << l_half_len);
+                for (j, got) in combined.iter().enumerate() {
+                    let mut want = Fr::zero();
+                    for (r, coeff) in l_halves.iter().zip(&coeffs) {
+                        let mut eq = Fr::one();
+                        for (i, r_i) in r.iter().enumerate() {
+                            let x_i = (j >> (l_half_len - 1 - i)) & 1;
+                            eq *= if x_i == 1 { *r_i } else { Fr::one() - *r_i };
+                        }
+                        want += *coeff * eq;
+                    }
+                    prop_assert_eq!(*got, want, "entry {}", j);
+                }
+            }
+
+            /// For any list of recorded muls, adds and MSMs (zero scalars included) and
+            /// any chunk size, every chunk file gnark reads holds true equations: each
+            /// mul op's result is scalar * point, each add op's result is point1 +
+            /// point2, the chunk's numMul and numAdd count its ops, and an MSM of n
+            /// terms gives n muls and n - 1 adds.
+            #[test]
+            fn prop_chunk_files_hold_only_true_ec_equations(
+                seed: u64,
+                shapes in prop::collection::vec((0u8..3, 1usize..5), 1..5),
+                chunk_size in 1usize..4,
+                zero_scalar in prop::bool::weighted(0.2),
+            ) {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut ec = ECCollector::new();
+                let (mut want_mul, mut want_add) = (0usize, 0usize);
+                for (i, &(kind, terms)) in shapes.iter().enumerate() {
+                    let pts: Vec<Bn256Point> =
+                        (0..terms).map(|_| Bn256Point::random(&mut rng)).collect();
+                    let mut scs: Vec<Fr> = (0..terms).map(|_| Fr::random(&mut rng)).collect();
+                    if zero_scalar && i == 0 {
+                        scs[0] = Fr::zero();
+                    }
+                    match kind {
+                        0 => {
+                            ec_mul_t(&mut ec, &pts[0], &scs[0]);
+                            want_mul += 1;
+                        }
+                        1 => {
+                            ec_add_t(&mut ec, &pts[0], &Bn256Point::random(&mut rng));
+                            want_add += 1;
+                        }
+                        _ => {
+                            msm_t(&mut ec, &pts, &scs);
+                            want_mul += terms;
+                            want_add += terms - 1;
+                        }
+                    }
+                }
+
+                let tmp = std::env::temp_dir().join(format!(
+                    "ec_chunk_prop_{}_{:?}",
+                    std::process::id(),
+                    std::thread::current().id()
+                ));
+                let _ = std::fs::remove_dir_all(&tmp);
+                let circuit_hash = ["0x01".to_string(), "0x02".to_string()];
+                write_chunked_output(&tmp, &ec.ops, chunk_size, "0x00", &circuit_hash).unwrap();
+
+                let (mut num_mul, mut num_add) = (0usize, 0usize);
+                let mut failure = None;
+                for i in 0..ec.ops.len().div_ceil(chunk_size) {
+                    let path = tmp.join(format!("chunk_{}.json", i));
+                    let chunk: serde_json::Value =
+                        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                    let mul_ops = chunk["mulOps"].as_array().unwrap();
+                    let add_ops = chunk["addOps"].as_array().unwrap();
+                    for op in mul_ops {
+                        let product = point_from_json(&op["point"])
+                            * fr_from_hex(op["scalar"].as_str().unwrap());
+                        if point_to_json(&product) != op["result"] {
+                            failure.get_or_insert(format!("chunk {}: a mul op is not scalar * point", i));
+                        }
+                    }
+                    for op in add_ops {
+                        let sum = point_from_json(&op["point1"]) + point_from_json(&op["point2"]);
+                        if point_to_json(&sum) != op["result"] {
+                            failure.get_or_insert(format!("chunk {}: an add op is not point1 + point2", i));
+                        }
+                    }
+                    if chunk["stats"]["numMul"] != mul_ops.len()
+                        || chunk["stats"]["numAdd"] != add_ops.len()
+                    {
+                        failure.get_or_insert(format!("chunk {}: stats do not count its ops", i));
+                    }
+                    num_mul += mul_ops.len();
+                    num_add += add_ops.len();
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+                prop_assert_eq!(failure, None);
+                prop_assert_eq!((num_mul, num_add), (want_mul, want_add));
+            }
+        }
+    }
 }

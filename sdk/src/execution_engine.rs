@@ -284,7 +284,7 @@ impl ExecutionEngineClient {
             .value(tip)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -303,7 +303,7 @@ impl ExecutionEngineClient {
             .cancelExecution(U256::from(request_id))
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -326,7 +326,7 @@ impl ExecutionEngineClient {
             .claimExecution(U256::from(request_id))
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -361,7 +361,7 @@ impl ExecutionEngineClient {
             )
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -492,7 +492,7 @@ impl ExecutionEngineClient {
             .pause()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }
@@ -507,7 +507,7 @@ impl ExecutionEngineClient {
             .unpause()
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
         Ok(receipt.transaction_hash)
     }
@@ -522,7 +522,7 @@ impl ExecutionEngineClient {
             .setProtocolFee(U256::from(fee_bps))
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -538,7 +538,7 @@ impl ExecutionEngineClient {
             .setFeeRecipient(recipient)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)
@@ -556,7 +556,7 @@ impl ExecutionEngineClient {
             .setReputation(reputation)
             .send()
             .await?
-            .get_successful_receipt()
+            .get_successful_receipt(self.client.receipt_timeout())
             .await?;
 
         Ok(receipt.transaction_hash)

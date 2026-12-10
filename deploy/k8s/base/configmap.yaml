@@ -32,13 +32,13 @@ data:
   CHAIN_ID: "31337"
 
   # Rust log filter (trace, debug, info, warn, error).
-  # Supports per-module filters, e.g. "info,operator=debug".
+  # Supports per-module filters, e.g. "info,tee_operator=debug".
   RUST_LOG: "info"
 
   # TEE enclave service URL.
   # In-cluster: "http://worldzk-enclave:8080"
   ENCLAVE_URL: "http://worldzk-enclave:8080"
 
-  # Event polling interval in seconds.
-  # 12 seconds matches Ethereum L1 block time.
+  # Indexer event polling interval in seconds (12 s matches Ethereum L1 block
+  # time). The operator does not read it; it polls every 5 seconds.
   POLL_INTERVAL_SECS: "12"

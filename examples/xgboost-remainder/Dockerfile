@@ -11,6 +11,8 @@ COPY Cargo.toml Cargo.lock ./
 # cargo rejects the manifest when its source file is missing)
 COPY src/ src/
 COPY benches/ benches/
+# Vendored Remainder shared-types (Cargo.toml [patch] points here)
+COPY third_party/ third_party/
 
 # Build in release mode (only the main binary)
 RUN cargo build --release --bin xgboost-remainder

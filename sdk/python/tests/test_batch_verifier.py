@@ -529,15 +529,15 @@ class TestEstimateTransactionCount:
     """Tests for estimate_transaction_count()."""
 
     def test_xgboost_88_layers_34_groups(self):
-        """88 layers / 8 = 11 continue, 34 groups / 16 = 3 finalize."""
+        """88 layers / 6 = 15 continue (ceil), 34 groups / 16 = 3 finalize."""
         result = BatchVerifier.estimate_transaction_count(88, 34)
         assert result["start"] == 1
-        assert result["continue"] == 11
+        assert result["continue"] == 15
         assert result["finalize"] == 3
-        assert result["total"] == 15
+        assert result["total"] == 19
 
     def test_exact_division(self):
-        result = BatchVerifier.estimate_transaction_count(16, 16)
+        result = BatchVerifier.estimate_transaction_count(12, 16)
         assert result["continue"] == 2
         assert result["finalize"] == 1
         assert result["total"] == 4
@@ -548,9 +548,9 @@ class TestEstimateTransactionCount:
 
     def test_large_circuit(self):
         result = BatchVerifier.estimate_transaction_count(200, 100)
-        assert result["continue"] == 25
+        assert result["continue"] == 34
         assert result["finalize"] == 7
-        assert result["total"] == 33
+        assert result["total"] == 42
 
 
 # ---------------------------------------------------------------------------

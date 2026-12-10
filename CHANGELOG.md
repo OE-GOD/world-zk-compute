@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- TypeScript SDK `DAGBatchVerifier`: `startVerification`, `continueVerification`,
+  `finalizeVerification` and `runFullVerification` take `publicInputs` and
+  `gensData` (the contract's arguments; the old methods sent `0x` for both and
+  could not verify). `DAGBatchSession.sender` is removed: the contract does not
+  return it.
+- Operator: unknown keys in the TOML config file are now an error at startup
+  (they were ignored). Remove keys the operator never read, such as
+  `risc0_version`, `image_ids` or `remainder_verifier_address`.
+- `ProverRegistry`: the constructor rejects a slash rate above 5000 basis
+  points, the cap `setSlashBasisPoints` already enforced.
+
 ## [0.1.0] - 2026-03-26
 
 ### Added

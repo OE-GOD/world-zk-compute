@@ -85,6 +85,20 @@ describe('ApiError.fromResponse', () => {
     expect(err.retryDelayMs).toBe(250);
   });
 
+  it('caps a huge rate limit hint at 60 s', () => {
+    expect(ApiError.fromResponse({ retry_after_seconds: 3600 }, 429).retryDelayMs).toBe(60000);
+    // Past setTimeout's 2^31-1 ms limit, which would otherwise fire after 1 ms.
+    expect(ApiError.fromResponse({ retry_after_seconds: 3e6 }, 429).retryDelayMs).toBe(60000);
+  });
+
+  it('caps a huge structured retry delay at 60 s', () => {
+    const err = ApiError.fromResponse(
+      { retry: { retryable: true, retryAfterMs: 3_600_000 } },
+      429
+    );
+    expect(err.retryDelayMs).toBe(60000);
+  });
+
   it('still classifies a structured body by its code', () => {
     const err = ApiError.fromResponse({ code: 'WZK-1030', message: 'bad key' }, 500);
     expect(err).toBeInstanceOf(AuthenticationError);
@@ -129,6 +143,61 @@ describe('Client.request with an unstructured error body', () => {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
+    };
+    const client = new Client({ baseUrl: 'http://localhost:1', maxRetries: 3 });
+    await expect(client.request('GET', '/x')).resolves.toEqual({ ok: true });
+    expect(calls).toBe(2);
+  });
+
+  // A write is only retried after a status that says the server refused it.
+  function respond(status: number, body: unknown = {}): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  it.each([502, 504])('does not retry a POST after a %i', async (status) => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return respond(status, { error: 'upstream' });
+    };
+    const client = new Client({ baseUrl: 'http://localhost:1', maxRetries: 3 });
+    const err = await client.request('POST', '/requests', { body: {} }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect((err as ApiError).httpStatus).toBe(status);
+    expect(calls).toBe(1);
+  });
+
+  it('does not retry a DELETE after a network error', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      throw new TypeError('fetch failed');
+    };
+    const client = new Client({ baseUrl: 'http://localhost:1', maxRetries: 3 });
+    const err = await client.request('DELETE', '/requests/1').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(calls).toBe(1);
+  });
+
+  it('still retries a POST after a 429', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return calls === 1 ? respond(429, { retry_after_seconds: 0.01 }) : respond(200, { ok: true });
+    };
+    const client = new Client({ baseUrl: 'http://localhost:1', maxRetries: 3 });
+    await expect(client.request('POST', '/requests', { body: {} })).resolves.toEqual({ ok: true });
+    expect(calls).toBe(2);
+  });
+
+  it('still retries a GET after a 502', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return calls === 1 ? respond(502, { retry_after_seconds: 0.01 }) : respond(200, { ok: true });
     };
     const client = new Client({ baseUrl: 'http://localhost:1', maxRetries: 3 });
     await expect(client.request('GET', '/x')).resolves.toEqual({ ok: true });

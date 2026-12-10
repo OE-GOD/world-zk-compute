@@ -3,28 +3,14 @@ pragma solidity ^0.8.20;
 
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
+import {IProgramRegistry} from "./IProgramRegistry.sol";
 
 /// @title ProgramRegistry
 /// @notice Registry for zkVM programs that can be executed on World ZK Compute
 /// @dev Programs are identified by their RISC Zero image ID (deterministic hash of the ELF).
 ///      Admin (via Ownable2Step) can verify/unverify programs and pause registration.
-contract ProgramRegistry is Ownable2Step, Pausable {
-    // ========================================================================
-    // TYPES
-    // ========================================================================
-
-    struct Program {
-        bytes32 imageId; // RISC Zero image ID (commitment to program)
-        address owner; // Who deployed this program
-        string name; // Human-readable name
-        string programUrl; // URL to download the ELF binary
-        bytes32 inputSchema; // Hash of expected input schema (optional)
-        uint256 registeredAt; // Block timestamp of registration
-        bool active; // Whether program is active
-        bool verified; // Whether program has been verified by admin
-        address verifierContract; // IProofVerifier address (0x0 = use default risc0)
-        string proofSystem; // "risc0" | "remainder" | "ezkl" (empty = risc0)
-    }
+contract ProgramRegistry is IProgramRegistry, Ownable2Step, Pausable {
+    // Program struct, the Program* events and the shared errors are declared in IProgramRegistry.
 
     // ========================================================================
     // STATE
@@ -42,16 +28,6 @@ contract ProgramRegistry is Ownable2Step, Pausable {
     // ========================================================================
     // EVENTS
     // ========================================================================
-
-    event ProgramRegistered(bytes32 indexed imageId, address indexed owner, string name, string programUrl);
-
-    event ProgramUpdated(bytes32 indexed imageId, string programUrl);
-
-    event ProgramDeactivated(bytes32 indexed imageId);
-    event ProgramReactivated(bytes32 indexed imageId);
-
-    event ProgramVerified(bytes32 indexed imageId);
-    event ProgramUnverified(bytes32 indexed imageId);
 
     event VerifierUpdated(bytes32 indexed programId, address oldVerifier, address newVerifier);
 
@@ -71,14 +47,6 @@ contract ProgramRegistry is Ownable2Step, Pausable {
     // ERRORS
     // ========================================================================
 
-    error ProgramAlreadyRegistered();
-    error ProgramNotFound();
-    error NotProgramOwner();
-    error InvalidImageId();
-    error ProgramAlreadyVerified();
-    error ProgramNotVerified();
-    error ProgramAlreadyActive();
-    error ProgramAlreadyInactive();
     error InvalidVerifierContract();
     error StringTooLong(string field, uint256 maxLength);
 

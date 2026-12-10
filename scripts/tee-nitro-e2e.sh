@@ -83,17 +83,17 @@ cd "$ROOT_DIR/contracts"
 REMAINDER_VERIFIER="${REMAINDER_VERIFIER:-0xDDdDddDdDdddDDddDDddDDDDdDdDDdDDdDDDDDDd}"
 export REMAINDER_VERIFIER
 
-DEPLOY_OUTPUT=$(forge script script/DeployTEEMLVerifier.s.sol:DeployTEEMLVerifier \
+# The deploy script reads its key from DEPLOYER_KEY and prints the proxy address.
+DEPLOY_OUTPUT=$(DEPLOYER_KEY="$DEPLOYER_KEY" forge script script/DeployTEEMLVerifier.s.sol:DeployTEEMLVerifier \
     --rpc-url "$RPC_URL" \
-    --private-key "$DEPLOYER_KEY" \
     --broadcast 2>&1) || {
     err "Contract deployment failed"
     echo "$DEPLOY_OUTPUT"
     exit 1
 }
 
-# Extract contract address from deployment output
-VERIFIER_ADDR=$(echo "$DEPLOY_OUTPUT" | grep -oE '0x[a-fA-F0-9]{40}' | tail -1)
+# Extract the proxy address (the output also prints the admin address)
+VERIFIER_ADDR=$(echo "$DEPLOY_OUTPUT" | grep "TEEMLVerifier deployed at:" | head -1 | awk '{print $NF}')
 if [ -z "$VERIFIER_ADDR" ]; then
     err "Could not extract verifier address from deployment output"
     echo "$DEPLOY_OUTPUT"

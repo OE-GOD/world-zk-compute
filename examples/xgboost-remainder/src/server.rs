@@ -12,9 +12,10 @@
 //! - **CORS**: Optional cross-origin support via `enable_cors` / `cors_origins`.
 //! - **Request timeout**: Per-request timeout on proof generation via `request_timeout_secs`.
 //!   Proofs run on the blocking thread pool, at most as many at once as the
-//!   async runtime has worker threads. A request waiting for its turn counts
-//!   toward the timeout. A proof cannot be cancelled: after a 504 it keeps
-//!   running to the end and its result is dropped.
+//!   async runtime has worker threads. A request that arrives while all of
+//!   them are busy is answered 503 at once instead of waiting. A proof cannot
+//!   be cancelled: after a 504 it keeps running to the end and its result is
+//!   dropped.
 
 use crate::abi_encode::encode_pedersen_gens;
 use crate::circuit::CachedProver;
@@ -32,7 +33,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, TryAcquireError};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// Maximum number of requests in a single batch.
@@ -122,6 +123,8 @@ pub struct ServerConfig {
     pub enable_cors: bool,
     /// Allowed CORS origins. When `None` and CORS enabled, allows all origins.
     pub cors_origins: Option<Vec<String>>,
+    /// Verify each proof before answering with it. Default: true.
+    pub self_verify: bool,
 }
 
 impl Default for ServerConfig {
@@ -135,6 +138,7 @@ impl Default for ServerConfig {
             request_timeout_secs: 120,
             enable_cors: false,
             cors_origins: None,
+            self_verify: true,
         }
     }
 }
@@ -296,7 +300,11 @@ pub async fn run_server_with_config(
     let num_features = model.num_features;
     let max_depth = model.max_depth;
 
-    let prover = CachedProver::new(model)?;
+    let mut prover = CachedProver::new(model)?;
+    prover.self_verify = config.self_verify;
+    if !prover.self_verify {
+        println!("Self-verification of proofs is off (--skip-self-verify)");
+    }
     let circuit_hash_hex = hex::encode(prover.circuit_hash);
 
     println!(
@@ -446,10 +454,14 @@ fn proof_permit_count() -> usize {
 /// in the server log: it can name internal values the client has no use for.
 const PROOF_PANIC_MESSAGE: &str = "proof generation panicked";
 
+/// Message sent to the client when every proof slot is taken.
+const PROOF_BUSY_MESSAGE: &str = "all proof slots are busy; no proof was started, retry later";
+
 /// Why a proof job gave no result.
 enum ProofJobError {
-    /// The request timeout passed first, while the job waited for a permit or
-    /// ran. A job that had started is still running.
+    /// No permit was free, so the job was not started.
+    Busy,
+    /// The request timeout passed while the job ran. The job is still running.
     TimedOut,
     /// The job returned an error, its blocking task was cancelled (only at
     /// runtime shutdown), or the permits were closed.
@@ -460,8 +472,13 @@ enum ProofJobError {
 
 /// Run a proof job on the blocking thread pool, under `timeout` unless it is zero.
 ///
-/// The job first waits for a permit from `permits`; the wait counts toward the
-/// timeout. Proving is CPU-bound and takes seconds. Run on an async worker it
+/// The job needs a permit from `permits`. It does not wait for one: when none
+/// is free it is not started and `Busy` is returned at once. Waiting requests
+/// would count the wait toward their timeout, so under sustained overload
+/// they would reach a slot with little time left, start a proof, time out and
+/// keep the slot, and every answer would be a 504.
+///
+/// Proving is CPU-bound and takes seconds. Run on an async worker it
 /// would stall every other request on that worker, and a timeout around it
 /// would never be checked, since the proof finishes before the timer is first
 /// polled. A blocking task cannot be cancelled: after a timeout it keeps
@@ -475,10 +492,13 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let run = async move {
-        let permit = permits.acquire_owned().await.map_err(|_closed| {
+    let permit = permits.try_acquire_owned().map_err(|e| match e {
+        TryAcquireError::NoPermits => ProofJobError::Busy,
+        TryAcquireError::Closed => {
             ProofJobError::Failed(anyhow::anyhow!("proof permits are closed"))
-        })?;
+        }
+    })?;
+    let run = async move {
         tokio::task::spawn_blocking(move || {
             // Released when the closure ends, that is when the proof ends,
             // also after the request has timed out.
@@ -518,6 +538,10 @@ fn join_error_to_job_error(err: tokio::task::JoinError) -> ProofJobError {
 /// The answer for a proof job of /prove or /prove/bundle that gave no result.
 fn single_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json<ErrorResponse>) {
     let (status, error) = match err {
+        ProofJobError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PROOF_BUSY_MESSAGE.to_string(),
+        ),
         ProofJobError::TimedOut => (
             StatusCode::GATEWAY_TIMEOUT,
             format!("Proof generation timed out after {}s", timeout.as_secs()),
@@ -537,6 +561,10 @@ fn single_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Jso
 /// The answer for a /prove/batch job that gave no result.
 fn batch_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json<ErrorResponse>) {
     let (status, error) = match err {
+        ProofJobError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            PROOF_BUSY_MESSAGE.to_string(),
+        ),
         ProofJobError::TimedOut => (
             StatusCode::GATEWAY_TIMEOUT,
             format!(
@@ -559,8 +587,8 @@ fn batch_proof_error(err: ProofJobError, timeout: Duration) -> (StatusCode, Json
 /// POST /prove -- generate a proof for the given features.
 ///
 /// Returns `X-Request-Duration` header with elapsed time in milliseconds.
-/// Returns 504 if waiting for a proof slot plus the proof take longer than the
-/// configured request timeout.
+/// Returns 503 at once if every proof slot is busy, and 504 if the proof takes
+/// longer than the configured request timeout.
 async fn prove_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProveRequest>,
@@ -613,8 +641,7 @@ type SingleProof = (Vec<u8>, Vec<u8>, Vec<u8>, Duration);
 
 /// Prove one feature vector on the blocking pool, under the request timeout.
 ///
-/// The proving time is measured inside the job, so it leaves out the wait for
-/// a permit.
+/// The proving time is measured inside the job.
 async fn prove_single(
     state: &Arc<AppState>,
     features: Vec<f64>,
@@ -637,8 +664,8 @@ async fn prove_single(
 
 /// POST /prove/bundle -- generate a self-contained ProofBundle JSON.
 ///
-/// Returns 504 if waiting for a proof slot plus the proof take longer than the
-/// configured request timeout.
+/// Returns 503 at once if every proof slot is busy, and 504 if the proof takes
+/// longer than the configured request timeout.
 async fn prove_bundle_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ProveRequest>,
@@ -1051,7 +1078,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_proof_jobs_never_run_more_at_once_than_permits() {
+    async fn test_proof_jobs_never_run_more_at_once_than_permits_and_the_rest_are_busy() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let shared = permits(2);
         let running = Arc::new(AtomicUsize::new(0));
@@ -1068,14 +1095,20 @@ mod tests {
                 Ok(())
             }));
         }
+        let (mut done, mut busy) = (0, 0);
         while let Some(joined) = jobs.join_next().await {
-            assert!(matches!(joined.unwrap(), Ok(())));
+            match joined.unwrap() {
+                Ok(()) => done += 1,
+                Err(ProofJobError::Busy) => busy += 1,
+                Err(_) => panic!("expected a result or Busy"),
+            }
         }
+        assert_eq!((done, busy), (2, 4));
         assert_eq!(most_at_once.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
-    async fn test_timed_out_job_keeps_its_permit_and_waiting_job_times_out() {
+    async fn test_timed_out_job_keeps_its_permit_and_next_job_is_refused_as_busy() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let shared = permits(1);
         let first = run_proof_job(shared.clone(), Duration::from_millis(50), || {
@@ -1090,18 +1123,16 @@ mod tests {
             "the timed-out job still runs and must still hold its permit"
         );
 
-        // A second job cannot start while the first runs; its timeout expires
-        // while it waits for the permit.
+        // A second job cannot start while the first runs; it is refused at
+        // once instead of waiting for the permit.
         let second_ran = Arc::new(AtomicBool::new(false));
         let flag = second_ran.clone();
-        let start = Instant::now();
         let second = run_proof_job(shared.clone(), Duration::from_millis(100), move || {
             flag.store(true, Ordering::SeqCst);
             Ok(())
         })
         .await;
-        assert!(matches!(second, Err(ProofJobError::TimedOut)));
-        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(matches!(second, Err(ProofJobError::Busy)));
         assert!(!second_ran.load(Ordering::SeqCst));
 
         // Once the first job ends, its permit is free again.
@@ -1110,6 +1141,33 @@ mod tests {
             .await
             .expect("the permit was not released when the job ended")
             .unwrap();
+    }
+
+    /// With every permit taken, a job is refused at once, also without a
+    /// timeout, and /prove, /prove/bundle and /prove/batch answer 503.
+    #[tokio::test]
+    async fn test_busy_proof_job_is_refused_at_once_with_503() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shared = permits(1);
+        let _taken = shared.clone().try_acquire_owned().unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let job = run_proof_job(shared.clone(), Duration::ZERO, move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), job)
+            .await
+            .expect("the job waited for a permit instead of being refused");
+        assert!(matches!(result, Err(ProofJobError::Busy)));
+        assert!(!ran.load(Ordering::SeqCst));
+
+        let (status, Json(body)) = single_proof_error(ProofJobError::Busy, Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.error, PROOF_BUSY_MESSAGE);
+        let (status, Json(body)) = batch_proof_error(ProofJobError::Busy, Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.error, PROOF_BUSY_MESSAGE);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -1160,5 +1218,191 @@ mod tests {
         };
         let err = run_server_with_config(model, config).await.unwrap_err();
         assert_eq!(err.to_string(), "Model has no trees");
+    }
+
+    /// Property tests of the proof slots, the timeout and the panic answer, over
+    /// random permit counts, job counts, durations and panic messages.
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Condvar;
+
+        /// A single-threaded runtime, like the server's with one worker: a job run
+        /// on its thread instead of the blocking pool would stop its timers.
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Counts of jobs that gave a result, were refused as busy, or failed.
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            done: usize,
+            busy: usize,
+            failed: usize,
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// With k permits and n jobs started together that all block until
+            /// released, min(n, k) jobs run and the others are refused as busy at
+            /// once; no more than k run at the same time, and every permit is free
+            /// again at the end.
+            #[test]
+            fn prop_jobs_beyond_the_permits_are_refused_not_queued(
+                num_permits in 1usize..4,
+                num_jobs in 1usize..9,
+            ) {
+                let (outcome, most_at_once, free_after) = runtime().block_on(async move {
+                    let shared = permits(num_permits);
+                    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                    let running = Arc::new(AtomicUsize::new(0));
+                    let most = Arc::new(AtomicUsize::new(0));
+                    let mut handles = Vec::new();
+                    for _ in 0..num_jobs {
+                        let (gate, running, most) = (gate.clone(), running.clone(), most.clone());
+                        handles.push(tokio::spawn(run_proof_job(
+                            shared.clone(),
+                            Duration::ZERO,
+                            move || {
+                                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                                most.fetch_max(now, Ordering::SeqCst);
+                                let (lock, released) = &*gate;
+                                let mut open = lock.lock().unwrap();
+                                while !*open {
+                                    open = released.wait(open).unwrap();
+                                }
+                                drop(open);
+                                running.fetch_sub(1, Ordering::SeqCst);
+                                Ok(())
+                            },
+                        )));
+                    }
+                    // Every job reaches its permit before any is released.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                    let mut outcome = Outcome { done: 0, busy: 0, failed: 0 };
+                    for handle in handles {
+                        match handle.await.unwrap() {
+                            Ok(()) => outcome.done += 1,
+                            Err(ProofJobError::Busy) => outcome.busy += 1,
+                            Err(_) => outcome.failed += 1,
+                        }
+                    }
+                    (outcome, most.load(Ordering::SeqCst), shared.available_permits())
+                });
+                let started = num_jobs.min(num_permits);
+                prop_assert_eq!(
+                    outcome,
+                    Outcome { done: started, busy: num_jobs - started, failed: 0 }
+                );
+                prop_assert!(most_at_once <= num_permits);
+                prop_assert_eq!(free_after, num_permits);
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(12))]
+
+            /// A job that runs longer than the timeout is answered TimedOut while it
+            /// still runs, and keeps its permit until it ends.
+            #[test]
+            fn prop_long_job_times_out_while_running_and_keeps_its_permit(
+                job_ms in 150u64..250,
+                timeout_ms in 5u64..40,
+            ) {
+                let (timed_out, ended_first, held, released) = runtime().block_on(async move {
+                    let shared = permits(1);
+                    let ended = Arc::new(AtomicBool::new(false));
+                    let flag = ended.clone();
+                    let result = run_proof_job(
+                        shared.clone(),
+                        Duration::from_millis(timeout_ms),
+                        move || {
+                            std::thread::sleep(Duration::from_millis(job_ms));
+                            flag.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .await;
+                    let timed_out = matches!(result, Err(ProofJobError::TimedOut));
+                    let ended_first = ended.load(Ordering::SeqCst);
+                    let held = shared.available_permits() == 0;
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while shared.available_permits() == 0 && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    (timed_out, ended_first, held, shared.available_permits() == 1)
+                });
+                prop_assert!(timed_out, "the job was not answered TimedOut");
+                prop_assert!(!ended_first, "the answer came only after the job ended");
+                prop_assert!(held, "the timed-out job gave up its permit while running");
+                prop_assert!(released, "the permit was not freed when the job ended");
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// A job that ends within the timeout (or with none) gives its own value
+            /// and frees its permit.
+            #[test]
+            fn prop_quick_job_returns_its_value_and_frees_its_permit(
+                value: u32,
+                timeout_ms in prop_oneof![Just(0u64), 1000u64..5000],
+            ) {
+                let (got, free) = runtime().block_on(async move {
+                    let shared = permits(1);
+                    let result =
+                        run_proof_job(shared.clone(), Duration::from_millis(timeout_ms), move || {
+                            Ok(value)
+                        })
+                        .await;
+                    (result.ok(), shared.available_permits())
+                });
+                prop_assert_eq!(got, Some(value));
+                prop_assert_eq!(free, 1);
+            }
+
+            /// Whatever a proof panics with, the single-proof answer (used by /prove
+            /// and /prove/bundle) and the /prove/batch answer are both 500 with the
+            /// fixed message, which never carries the panic text, and the permit is
+            /// freed.
+            #[test]
+            fn prop_panic_answer_never_carries_the_panic_text(
+                message in "[a-zA-Z0-9]{6,24}",
+                timeout_ms in prop_oneof![Just(0u64), 1000u64..5000],
+            ) {
+                type Mapper = fn(ProofJobError, Duration) -> (StatusCode, Json<ErrorResponse>);
+                let mappers: [(&str, Mapper); 2] =
+                    [("single", single_proof_error), ("batch", batch_proof_error)];
+                for (route, mapper) in mappers {
+                    let text = message.clone();
+                    let (err, free) = runtime().block_on(async move {
+                        let shared = permits(1);
+                        let result = run_proof_job(
+                            shared.clone(),
+                            Duration::from_millis(timeout_ms),
+                            move || -> anyhow::Result<()> { std::panic::panic_any(text) },
+                        )
+                        .await;
+                        (result.err(), shared.available_permits())
+                    });
+                    prop_assert_eq!(free, 1);
+                    let Some(err) = err else {
+                        return Err(TestCaseError::fail("the job panicked, it cannot succeed"));
+                    };
+                    let (status, Json(body)) = mapper(err, Duration::ZERO);
+                    prop_assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{} route", route);
+                    prop_assert_eq!(&body.error, PROOF_PANIC_MESSAGE, "{} route", route);
+                    prop_assert!(!body.error.contains(&message), "{} route", route);
+                }
+            }
+        }
     }
 }

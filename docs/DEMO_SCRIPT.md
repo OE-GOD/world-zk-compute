@@ -250,7 +250,7 @@ curl -s "http://localhost:8080/transparency/proof/0" | python3 -m json.tool
 |---|---|---|---|
 | TEE attestation (happy path) | ~$0.0001 | TEE hardware | Normal operation |
 | ZK proof off-chain | Free (CPU only) | Math only | Auditor spot-check |
-| ZK proof on-chain (Arbitrum) | ~$0.02 (3-6M gas) | Math only | Dispute resolution |
+| ZK proof on-chain (Arbitrum) | ~$0.02 (3-6M gas, estimate, not measured) | Math only | Dispute resolution |
 
 > "The happy path costs a fraction of a cent. ZK proofs are generated only when
 > someone challenges a result -- it is like insurance for your AI decisions.
@@ -303,7 +303,7 @@ cargo install --path crates/zkml-verifier   # Rust CLI
 | "How long does proving take?" | 4-5 seconds for an 88-layer XGBoost model. (The demo stack cannot show this: it runs in mock mode.) |
 | "What about larger models?" | Tree-based models cover most banking ML (credit scoring, fraud, AML). Neural network support is on the roadmap. |
 | "Is this on mainnet?" | No, and not on Arbitrum Sepolia either: `deployments/arbitrum-sepolia.json` records no deployed contract. The Solidity ZK verifier contract (`RemainderVerifier`, 136,142 bytes) is over the 24,576-byte contract size limit of Ethereum, Arbitrum One and World Chain and of their Sepolia testnets, so of the Solidity contracts only the TEE contract can be deployed on them. |
-| "What is the gas cost?" | 3-6M gas on Arbitrum (~$0.02) for ZK dispute resolution via hybrid Stylus+Groth16. TEE happy path is ~$0.0001. |
+| "What is the gas cost?" | 3-6M gas on Arbitrum (~$0.02; estimate, not measured) for ZK dispute resolution via hybrid Stylus+Groth16. TEE happy path is ~$0.0001. |
 | "Can we use our existing models?" | Yes, for XGBoost and LightGBM models exported as JSON. No retraining needed. |
 | "How does this help with EU AI Act?" | Art. 11 (technical docs), Art. 12 (record-keeping), Art. 13 (transparency), Art. 15 (accuracy) -- see docs/AUDIT_TRAIL.md Section 3.2. |
 | "What about GDPR?" | Only hashes are stored on-chain, never PII. Input features are protected by Pedersen commitments in proofs. Raw features stored only in access-controlled off-chain archives. |

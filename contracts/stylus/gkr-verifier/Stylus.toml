@@ -1,0 +1,5 @@
+# Required by cargo-stylus 0.10+ (`cargo stylus check` refuses to run without it).
+# No networks or deployments are recorded here.
+[workspace.networks]
+
+[contract.deployments]

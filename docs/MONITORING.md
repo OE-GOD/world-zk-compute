@@ -22,7 +22,7 @@ The **verifier service** does not currently expose a `/metrics` endpoint; it onl
 
 ## Quick Start with Docker Compose
 
-The repository root already contains a `docker-compose.monitoring.yml`; do not create or overwrite it. It is a different stack from the manual setup below: it uses the files under `monitoring/` (not `deploy/prometheus.yml` and `deploy/grafana-dashboard.json`), names the operator scrape job `operator` (not `worldzk-operator`), and publishes Grafana on port 3001. Its two services (excerpt):
+The repository root already contains a `docker-compose.monitoring.yml`; do not create or overwrite it. It is a different stack from the manual setup below: it uses the files under `monitoring/` (not `deploy/prometheus.yml` and `deploy/grafana-dashboard.json`), names the operator scrape job `operator` (not `worldzk-operator`), and publishes Grafana on host port 3002. Its two services (excerpt):
 
 ```yaml
 services:
@@ -41,7 +41,7 @@ services:
   grafana:
     image: grafana/grafana:11.1.0
     ports:
-      - "3001:3000"
+      - "3002:3000"
     volumes:
       - ./monitoring/grafana-operator.json:/var/lib/grafana/dashboards/operator.json:ro
       - ./monitoring/grafana-enclave.json:/var/lib/grafana/dashboards/enclave.json:ro
@@ -56,9 +56,9 @@ It layers on top of a base compose file, whose `operator` service Prometheus scr
 docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
 ```
 
-As shipped, this command cannot start every service: `private-input-server` in `docker-compose.yml` (`3001:3001`) and `grafana` in `docker-compose.monitoring.yml` (`3001:3000`) publish the same host port 3001, so one of the two fails to start until one mapping is changed. This was checked with `docker compose ... config`, which lists both mappings; the stack was not started.
+Grafana is published on host port 3002 because `private-input-server` in `docker-compose.yml` already uses 3001.
 
-Once that conflict is resolved, Prometheus is at http://localhost:9091 and Grafana at http://localhost:3001 (admin / `$GRAFANA_PASSWORD`, default `admin`). `monitoring/prometheus.yml` also defines `enclave`, `warm-prover` and `indexer` jobs, but only the operator and the risc0 prover export Prometheus-format metrics (the enclave's `/metrics` is JSON), so those three jobs deliver no metrics.
+Prometheus is at http://localhost:9091 and Grafana at http://localhost:3002 (admin / `$GRAFANA_PASSWORD`, default `admin`). `monitoring/prometheus.yml` also defines `enclave`, `warm-prover` and `indexer` jobs, but only the operator and the risc0 prover export Prometheus-format metrics (the enclave's `/metrics` is JSON), so those three jobs deliver no metrics.
 
 ## Manual Setup
 
@@ -227,7 +227,7 @@ These are the most important metrics for day-to-day operations:
 
 4. **`up{job="worldzk-operator"}`** -- Basic availability. If 0, the operator process is down.
 
-5. **`operator_stylus_disputes_resolved` vs `operator_solidity_disputes_resolved`** -- Indicates which on-chain verifier is being used. Stylus disputes cost ~3-6M gas; a Solidity dispute verified in one transaction is estimated at about 198M gas (`eth_estimateGas` for the test fixture on Anvil: 198,259,338).
+5. **`operator_stylus_disputes_resolved` vs `operator_solidity_disputes_resolved`** -- Indicates which on-chain verifier is being used. Stylus disputes cost ~3-6M gas (estimate, not measured); a Solidity dispute verified in one transaction is estimated at about 198M gas (`eth_estimateGas` for the test fixture on Anvil: 198,259,338).
 
 ## Alerting Rules
 

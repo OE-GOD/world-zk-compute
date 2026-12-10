@@ -60,7 +60,7 @@ OPTIONS:
 
 ACCESS:
   Prometheus:  http://localhost:9091
-  Grafana:     http://localhost:3001  (admin/admin)
+  Grafana:     http://localhost:3002  (admin/admin)
 
 DASHBOARDS:
   Grafana ships with pre-provisioned dashboards:
@@ -135,7 +135,7 @@ case "$ACTION" in
         header "============================================================"
         echo ""
         printf "  ${BOLD}%-14s${RESET} %s\n" "Prometheus:" "http://localhost:9091"
-        printf "  ${BOLD}%-14s${RESET} %s\n" "Grafana:" "http://localhost:3001  (admin/admin)"
+        printf "  ${BOLD}%-14s${RESET} %s\n" "Grafana:" "http://localhost:3002  (admin/admin)"
         echo ""
         info "Grafana dashboards are auto-provisioned (operator, enclave, indexer, sepolia)."
         info "To stop: ./scripts/sepolia-monitoring.sh --down"

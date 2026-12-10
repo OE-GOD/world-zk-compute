@@ -411,6 +411,9 @@ jobs:
       - name: Run tests
         run: cargo test --manifest-path examples/xgboost-remainder/Cargo.toml
 
+      - name: Test the vendored Remainder shared-types crate
+        run: cargo test --manifest-path examples/xgboost-remainder/Cargo.toml -p shared-types
+
   workspace-clippy:
     name: Workspace Clippy
     runs-on: ubuntu-latest
@@ -574,7 +577,8 @@ jobs:
       - name: Run postgres integration tests
         env:
           DATABASE_URL: postgres://test:test@localhost:5432/indexer_test
-        run: cargo test -p tee-indexer --features postgres -- --ignored
+        # The tests share one database and each clears its tables first.
+        run: cargo test -p tee-indexer --features postgres -- --ignored --test-threads=1
 
       - name: Verify schema tables exist
         env:

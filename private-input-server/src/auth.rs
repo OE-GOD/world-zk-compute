@@ -392,6 +392,15 @@ mod tests {
         assert!(matches!(err, AuthError::RpcError(_)));
     }
 
+    /// A local address nothing listens on: a port the OS gave out, closed
+    /// again before it is returned.
+    async fn closed_local_port() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr.to_string()
+    }
+
     /// The error is answered to the HTTP client, so it must not name the RPC
     /// URL: its path often holds the provider's API key.
     #[tokio::test]
@@ -403,10 +412,11 @@ mod tests {
         let not_json = format!("http://{}/v2/SECRETKEY", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(|| async { "not JSON" });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let refused = format!("http://{}/v2/SECRETKEY", closed_local_port().await);
 
         for (rpc_url, failure) in [
             (not_json.as_str(), "RPC response parse error"),
-            ("http://127.0.0.1:1/v2/SECRETKEY", "RPC request failed"),
+            (refused.as_str(), "RPC request failed"),
         ] {
             let err = verify_on_chain_claim(rpc_url, &Address::ZERO, 1, &Address::ZERO)
                 .await
@@ -433,6 +443,110 @@ mod tests {
             ("https://\t/SECRET/x", "<URL not shown>"),
         ] {
             assert_eq!(url_origin(url), origin);
+        }
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// `ExecutionEngine.getRequest` returns its request as a static
+            /// tuple of 13 words, with no offset word in front. For any
+            /// request, the status and claimer read back are the ones in
+            /// words 7 and 8, whatever the other words hold and whatever
+            /// bytes (any number, not only whole words) follow the 13 words.
+            /// Every length shorter than 13 words is refused as too short.
+            #[test]
+            fn prop_decode_claim_reads_status_and_claimer_of_any_request(
+                other_words in prop::collection::vec(any::<[u8; 32]>(), 11),
+                status in any::<u8>(),
+                claimer in any::<[u8; 20]>(),
+                trailing in prop::collection::vec(any::<u8>(), 0..100),
+            ) {
+                let mut bytes = Vec::with_capacity(13 * 32);
+                let mut others = other_words.iter();
+                for word in 0..13 {
+                    match word {
+                        7 => {
+                            let mut w = [0u8; 32];
+                            w[31] = status;
+                            bytes.extend_from_slice(&w);
+                        }
+                        8 => {
+                            let mut w = [0u8; 32];
+                            w[12..].copy_from_slice(&claimer);
+                            bytes.extend_from_slice(&w);
+                        }
+                        _ => bytes.extend_from_slice(others.next().unwrap()),
+                    }
+                }
+
+                let (got_status, got_claimer) = decode_claim(&bytes)
+                    .map_err(|e| TestCaseError::fail(format!("{e}")))?;
+                prop_assert_eq!(got_status, status);
+                prop_assert_eq!(got_claimer, Address::from(claimer));
+
+                // Every prefix shorter than the 13 words is refused
+                for len in 0..13 * 32 {
+                    match decode_claim(&bytes[..len]) {
+                        Err(AuthError::RpcError(msg)) => prop_assert_eq!(
+                            msg,
+                            format!("Response too short: {len} bytes")
+                        ),
+                        other => prop_assert!(false, "{} bytes gave {:?}", len, other),
+                    }
+                }
+
+                // Bytes after the 13 words do not move words 7 and 8
+                let mut longer = bytes.clone();
+                longer.extend_from_slice(&trailing);
+                let (long_status, long_claimer) = decode_claim(&longer)
+                    .map_err(|e| TestCaseError::fail(format!("{e}")))?;
+                prop_assert_eq!(long_status, status);
+                prop_assert_eq!(long_claimer, Address::from(claimer));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            /// The error of a failed RPC call is answered to the HTTP client,
+            /// so it never holds the RPC URL's path or query, where providers
+            /// put the API key: not for a refused connection, and not for an
+            /// answer that is not JSON.
+            #[test]
+            fn prop_rpc_failure_never_reveals_the_rpc_url(
+                secret in "K[A-Z0-9]{12}",
+                in_query in any::<bool>(),
+                refused in any::<bool>(),
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let err = runtime.block_on(async {
+                    let authority = if refused {
+                        closed_local_port().await
+                    } else {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let addr = listener.local_addr().unwrap();
+                        let app = axum::Router::new().fallback(|| async { "not JSON" });
+                        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                        addr.to_string()
+                    };
+                    let rpc_url = if in_query {
+                        format!("http://{authority}/rpc?apikey={secret}")
+                    } else {
+                        format!("http://{authority}/v2/{secret}")
+                    };
+                    verify_on_chain_claim(&rpc_url, &Address::ZERO, 1, &Address::ZERO)
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                });
+                prop_assert!(!err.contains(&secret), "{}", err);
+            }
         }
     }
 }

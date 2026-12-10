@@ -21,12 +21,10 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
-        {{- with $canary.annotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- /* Same Prometheus annotations as the main operator pod; precedence:
+             these keys, then $canary.annotations, then global podAnnotations. */}}
+        {{- $promAnnotations := dict "prometheus.io/scrape" "true" "prometheus.io/port" (toString .Values.operator.port) "prometheus.io/path" "/metrics" }}
+        {{- toYaml (merge $promAnnotations (deepCopy ($canary.annotations | default dict)) (deepCopy (.Values.podAnnotations | default dict))) | nindent 8 }}
       labels:
         {{- include "worldzk.operator.canary.labels" . | nindent 8 }}
     spec:
@@ -64,6 +62,10 @@ spec:
               value: {{ .Values.operator.port | quote }}
             - name: METRICS_BIND_ADDR
               value: "0.0.0.0"
+            # Crash-recovery state on a writable volume (root filesystem is
+            # read-only); see operator-deployment.yaml.
+            - name: STATE_FILE
+              value: /app/state/operator-state.json
             {{- range $key, $value := $mergedEnv }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -85,12 +87,16 @@ spec:
           volumeMounts:
             - name: proof-storage
               mountPath: /app/proofs
+            - name: state
+              mountPath: /app/state
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: proof-storage
           emptyDir:
             sizeLimit: {{ $canary.proofStorageSizeLimit | default .Values.operator.proofStorageSizeLimit }}
+        - name: state
+          emptyDir: {}
         - name: tmp
           emptyDir: {}
       {{- with .Values.nodeSelector }}

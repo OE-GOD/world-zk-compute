@@ -402,14 +402,13 @@ async fn test_batch_with_mixed_feature_counts() {
         .contains("Expected 5 features"));
 }
 
-/// With a 1 s timeout, /prove and /prove/bundle answer 504 while the proof
-/// (several seconds on the sample model) is still running, and /health still
-/// answers. One runtime worker: a proof run on it would hold every request.
-/// One worker also means one proof at a time, so the /prove/bundle request
-/// times out while it waits for the first, still running, proof to end.
+/// With a 1 s timeout, /prove answers 504 while the proof (several seconds on
+/// the sample model) is still running, and /health still answers. One runtime
+/// worker means one proof slot, and the timed-out proof keeps it until it
+/// ends, so a /prove/bundle request sent next is refused with 503 at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore]
-async fn test_prove_and_bundle_time_out_with_504_while_proof_runs() {
+async fn test_prove_times_out_with_504_and_next_request_is_busy() {
     let port = free_port();
     let config = ServerConfig {
         port,
@@ -419,45 +418,56 @@ async fn test_prove_and_bundle_time_out_with_504_while_proof_runs() {
     };
     let base_url = start_server(config).await;
     let client = reqwest::Client::new();
+    let features = serde_json::json!({"features": [0.6, 0.2, 0.8, 0.5, 0.3]});
 
-    for route in ["/prove", "/prove/bundle"] {
-        let start = std::time::Instant::now();
-        let resp = client
-            .post(format!("{}{}", base_url, route))
-            .json(&serde_json::json!({"features": [0.6, 0.2, 0.8, 0.5, 0.3]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 504, "{}", route);
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{} answered after {:?}",
-            route,
-            start.elapsed()
-        );
-        let body: serde_json::Value = resp.json().await.unwrap();
-        assert!(body["error"].as_str().unwrap().contains("timed out"));
+    let start = std::time::Instant::now();
+    let resp = client
+        .post(format!("{}/prove", base_url))
+        .json(&features)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "answered after {:?}",
+        start.elapsed()
+    );
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert!(body["error"].as_str().unwrap().contains("timed out"));
 
-        // The timed-out proof keeps running on the blocking pool; the server
-        // still answers other requests.
-        let start = std::time::Instant::now();
-        let health = client
-            .get(format!("{}/health", base_url))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(health.status(), 200);
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
+    // The timed-out proof keeps running on the blocking pool; the server
+    // still answers other requests.
+    let start = std::time::Instant::now();
+    let health = client
+        .get(format!("{}/health", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let start = std::time::Instant::now();
+    let resp = client
+        .post(format!("{}/prove/bundle", base_url))
+        .json(&features)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "answered after {:?}",
+        start.elapsed()
+    );
 }
 
 /// Two /prove requests sent at once on a server with one runtime worker: the
-/// server runs at most one proof at a time, so the second proof starts only
-/// when the first ends. Each response's prove_time_ms covers only its own
-/// proof, so a proof's start is its response time minus prove_time_ms.
+/// server runs at most one proof at a time, so one request gets its proof and
+/// the other is refused with 503 instead of waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore]
-async fn test_one_worker_server_runs_one_proof_at_a_time() {
+async fn test_one_worker_server_runs_one_proof_and_refuses_the_other() {
     let port = free_port();
     let config = ServerConfig {
         port,
@@ -468,33 +478,18 @@ async fn test_one_worker_server_runs_one_proof_at_a_time() {
     let base_url = start_server(config).await;
     let client = reqwest::Client::new();
 
-    let t0 = std::time::Instant::now();
     let prove = || async {
-        let resp = client
+        client
             .post(format!("{}/prove", base_url))
             .json(&serde_json::json!({"features": [0.6, 0.2, 0.8, 0.5, 0.3]}))
             .send()
             .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let body: serde_json::Value = resp.json().await.unwrap();
-        let end = t0.elapsed();
-        let prove_time = Duration::from_millis(body["prove_time_ms"].as_u64().unwrap());
-        (end.saturating_sub(prove_time), end, prove_time)
+            .unwrap()
+            .status()
+            .as_u16()
     };
     let (a, b) = tokio::join!(prove(), prove());
-    let (first, second) = if a.1 <= b.1 { (a, b) } else { (b, a) };
-    let (_, first_end, first_prove) = first;
-    let (second_start, _, _) = second;
-
-    // Run one after the other, the second proof starts as the first ends (a
-    // few milliseconds before its response arrives). Run side by side, it
-    // starts at about t0, a whole proof before the first one ends.
-    assert!(
-        second_start + first_prove / 2 >= first_end,
-        "the proofs overlapped: second started at {:?}, first ended at {:?} after {:?}",
-        second_start,
-        first_end,
-        first_prove
-    );
+    let mut statuses = [a, b];
+    statuses.sort();
+    assert_eq!(statuses, [200, 503]);
 }

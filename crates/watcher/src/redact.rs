@@ -164,4 +164,120 @@ mod tests {
             assert_eq!(url_origin(url), "<URL not shown>", "{url}");
         }
     }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A URL with secrets in every part that is not the origin.
+        #[derive(Debug, Clone)]
+        struct SecretUrl {
+            scheme: &'static str,
+            host: String,
+            port: Option<u16>,
+            user: Option<(String, String)>,
+            path: Option<String>,
+            query: Option<String>,
+            fragment: Option<String>,
+        }
+
+        impl SecretUrl {
+            fn text(&self) -> String {
+                let mut s = format!("{}://", self.scheme);
+                if let Some((user, password)) = &self.user {
+                    s.push_str(&format!("{user}:{password}@"));
+                }
+                s.push_str(&self.host);
+                if let Some(port) = self.port {
+                    s.push_str(&format!(":{port}"));
+                }
+                if let Some(path) = &self.path {
+                    s.push_str(&format!("/v2/{path}"));
+                }
+                if let Some(query) = &self.query {
+                    s.push_str(&format!("?key={query}"));
+                }
+                if let Some(fragment) = &self.fragment {
+                    s.push_str(&format!("#{fragment}"));
+                }
+                s
+            }
+
+            fn secrets(&self) -> Vec<&str> {
+                let mut out = Vec::new();
+                if let Some((user, password)) = &self.user {
+                    out.push(user.as_str());
+                    out.push(password.as_str());
+                }
+                out.extend(self.path.as_deref());
+                out.extend(self.query.as_deref());
+                out.extend(self.fragment.as_deref());
+                out
+            }
+
+            fn origin(&self) -> String {
+                // The parser leaves out the scheme's default port.
+                let default = match self.scheme {
+                    "http" | "ws" => Some(80),
+                    "https" | "wss" => Some(443),
+                    _ => None,
+                };
+                match self.port.filter(|p| Some(*p) != default) {
+                    Some(port) => format!("{}://{}:{port}", self.scheme, self.host),
+                    None => format!("{}://{}", self.scheme, self.host),
+                }
+            }
+        }
+
+        fn secret() -> impl Strategy<Value = String> {
+            "S[A-Za-z0-9]{11,20}"
+        }
+
+        fn secret_url() -> impl Strategy<Value = SecretUrl> {
+            (
+                prop::sample::select(vec!["http", "https", "ws", "wss"]),
+                "[a-z]{1,8}(\\.[a-z]{1,8}){0,2}",
+                prop::option::of(1u16..),
+                prop::option::of((secret(), secret())),
+                prop::option::of(secret()),
+                prop::option::of(secret()),
+                prop::option::of(secret()),
+            )
+                .prop_map(|(scheme, host, port, user, path, query, fragment)| {
+                    SecretUrl {
+                        scheme,
+                        host,
+                        port,
+                        user,
+                        path,
+                        query,
+                        fragment,
+                    }
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            /// A URL in an error text is cut to scheme, host and port: no
+            /// credential, path, query or fragment is left, and the text
+            /// around it is kept.
+            #[test]
+            fn prop_redact_urls_leaves_only_the_origin(
+                url in secret_url(),
+                before in "([a-z ]{0,12} )?",
+                after in prop::sample::select(vec!["", ": timed out", ") refused", ", retrying", "\" x"]),
+            ) {
+                let text = format!("{before}{}{after}", url.text());
+                let redacted = redact_urls(&text);
+                for secret in url.secrets() {
+                    prop_assert!(!redacted.contains(secret), "{} in {}", secret, redacted);
+                }
+                prop_assert_eq!(url_origin(&url.text()), url.origin());
+                prop_assert_eq!(redacted, format!("{before}{}{after}", url.origin()));
+            }
+        }
+    }
 }

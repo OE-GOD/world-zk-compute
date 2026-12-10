@@ -153,8 +153,12 @@ fn main() -> Result<()> {
     // This captures ALL absorbed values for Solidity testing.
 
     // The circuit description hash values (observed from debug output above).
-    // These are the SHA3-256 hash of the GKRCircuitDescription JSON,
+    // These are the SHA3-256 hash of the serde_json-serialized GKRCircuitDescription
+    // (Remainder's CircuitHashType::Sha3_256, see
+    // remainder::prover::helpers::get_circuit_description_hash_as_field_elems),
     // split into two 16-byte halves and interpreted as Fq field elements (LE).
+    // This is the circuit-description hash, not the SHA-256 model-description hash
+    // that circuit.rs computes as `circuit_hash` for the non-DAG path.
     //
     // From the debug output:
     //   Circuit desc hash part 1: 0x0000...5a9fc1776ad5b87f01d493983001d78f

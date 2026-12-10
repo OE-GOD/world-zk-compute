@@ -221,7 +221,7 @@ independent set of registrations.
    - If `codeSizeLimit >= 200000` and `gasLimit >= 500000000`: Full
      stack including `RemainderVerifier` and DAG circuit registration.
    - If `codeSizeLimit >= 200000` but `gasLimit < 500000000`: Deploy
-     `RemainderVerifier` but use batch verification (15 txs) or
+     `RemainderVerifier` but use batch verification (19 txs) or
      Groth16 hybrid mode instead of single-tx verification.
 
 3. **Check for a RISC Zero verifier router**
@@ -281,9 +281,10 @@ independent set of registrations.
 
 - **Code size limit**: 24KB (EIP-170). `RemainderVerifier` and its
   libraries exceed this limit. Only TEE-path contracts are deployable.
-- **Gas limit**: 30M per block. Full GKR DAG verification (~254M gas)
+- **Gas limit**: 30M per block. Full GKR DAG verification (about 198M gas)
   is impossible in a single transaction. Use batch verification
-  (15 txs, 13-28M each) if ZK dispute resolution is needed on L1.
+  (19 txs plus an optional cleanup, 8.6-27.7M each measured) if ZK
+  dispute resolution is needed on L1.
 - **Verifier router**: Available at known addresses (see table above).
 - **Block time**: ~12s. Set `POLL_INTERVAL_SECS=12` for the indexer.
 
@@ -294,7 +295,7 @@ independent set of registrations.
   2026-11-22). `RemainderVerifier` cannot be deployed there, so the items
   below that rely on it do not apply until it fits.
 - **Gas limit**: 500M+ (Arbitrum uses ArbGas). Single-tx GKR
-  verification is feasible but expensive (~254M gas).
+  verification is feasible but expensive (about 198M gas).
 - **Stylus support**: Arbitrum Stylus enables WASM execution.
   The Stylus GKR verifier (`contracts/stylus/gkr-verifier/`) can be
   deployed for cheaper verification via EVM precompiles. Set with
@@ -353,8 +354,8 @@ independent set of registrations.
 | `submitResult()` | ~50K gas | ~50K gas | ~50K gas |
 | `challenge()` | ~50K gas | ~50K gas | ~50K gas |
 | `finalize()` | ~30K gas | ~30K gas | ~30K gas |
-| Full GKR verify | N/A (>30M) | ~254M gas | ~254M gas |
-| Batch verify (15 txs) | ~13-28M each | ~13-28M each | ~13-28M each |
+| Full GKR verify | N/A (>30M) | about 198M gas | about 198M gas |
+| Batch verify (19 txs) | 8.6-27.7M each | 8.6-27.7M each | 8.6-27.7M each |
 | Groth16 hybrid | ~51M gas | ~51M gas | ~51M gas |
 
 On L2 chains (Arbitrum, World Chain), the actual cost in ETH also

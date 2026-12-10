@@ -1,75 +1,133 @@
 # Operator Service Configuration
 #
-# All fields are optional. Environment variables always take precedence
-# over values in this file. If a field is not set here or in an env var,
-# the built-in default is used (shown in comments below).
+# Every key the config file accepts is listed below, commented out, with its
+# built-in default. All keys are optional in the file; private_key and
+# tee_verifier_address must then come from their env vars.
+#
+# Precedence: environment variable > this file > built-in default.
+# Unknown keys are an error, so a misspelt key stops the operator at startup.
+# Keys marked "currently unused" are parsed (some are range-checked or warned
+# about), but nothing in the operator acts on them yet.
 #
 # Usage:
 #   tee-operator --config config.toml submit --features '[1.0, 2.0]'
 
-# Ethereum JSON-RPC URL.
-# Env var: OPERATOR_RPC_URL
-# Default: "http://127.0.0.1:8545"
+# --- Chain -------------------------------------------------------------------
+
+# Ethereum JSON-RPC URL. Can carry an API key: prefer the env var. Env: OPERATOR_RPC_URL
 # rpc_url = "http://127.0.0.1:8545"
 
-# Operator private key (hex, with or without 0x prefix).
-# Env var: OPERATOR_PRIVATE_KEY
-# REQUIRED (no default).
-# private_key = "0x..."
+# Operator private key (64 hex chars, 0x optional). Secret: prefer the env var. Env: OPERATOR_PRIVATE_KEY. Required, no default.
+# private_key = "0xYOUR_PRIVATE_KEY"
 
-# TEEMLVerifier contract address.
-# Env var: TEE_VERIFIER_ADDRESS
-# REQUIRED (no default).
-# tee_verifier_address = "0x..."
+# TEEMLVerifier contract address. Env: TEE_VERIFIER_ADDRESS. Required, no default.
+# tee_verifier_address = "0x0000000000000000000000000000000000000000"
 
-# Enclave HTTP endpoint URL.
-# Env var: ENCLAVE_URL
-# Default: "http://127.0.0.1:8080"
-# enclave_url = "http://127.0.0.1:8080"
+# Extra contract addresses; default empty = [tee_verifier_address]. Currently unused: watch uses tee_verifier_address only. Env: CONTRACT_ADDRESSES (comma-separated)
+# contracts = ["0x0000000000000000000000000000000000000000"]
 
-# Path to the XGBoost model JSON file.
-# Env var: MODEL_PATH
-# Default: "./model.json"
-# model_path = "./model.json"
-
-# Directory for storing pre-computed proofs.
-# Env var: PROOFS_DIR
-# Default: "./proofs"
-# proofs_dir = "./proofs"
-
-# Prover stake amount in wei.
-# Env var: PROVER_STAKE
-# Default: "100000000000000000" (0.1 ETH)
+# Stake in wei sent with each submitResult (default 0.1 ETH). Env: PROVER_STAKE
 # prover_stake = "100000000000000000"
 
-# Path to the precompute_proof binary.
-# Env var: PRECOMPUTE_BIN
-# Default: "precompute_proof"
-# precompute_bin = "precompute_proof"
+# Simulate without sending transactions; OR-ed with the --dry-run flag of `watch`. Env: DRY_RUN
+# dry_run = false
 
-# Enable AWS Nitro attestation verification.
-# Env var: NITRO_VERIFICATION
-# Default: false
+# Watcher state file for resuming after a restart. Env: STATE_FILE
+# state_file = "./operator-state.json"
+
+# --- Enclave and attestation -------------------------------------------------
+
+# Enclave HTTP endpoint. Env: ENCLAVE_URL
+# enclave_url = "http://127.0.0.1:8080"
+
+# Total timeout for enclave HTTP requests, seconds. Env: ENCLAVE_TIMEOUT_SECS
+# enclave_timeout_secs = 30
+
+# Verify the enclave's Nitro attestation before submit. Env: NITRO_VERIFICATION
 # nitro_verification = false
 
-# Expected PCR0 value for strict enclave identity verification.
-# Env var: EXPECTED_PCR0
-# Default: none (skip PCR0 check)
+# Expected PCR0 (hex); default none = PCR0 not checked. Env: EXPECTED_PCR0
 # expected_pcr0 = "aabbccdd..."
 
-# Attestation cache TTL in seconds.
-# Env var: ATTESTATION_CACHE_TTL
-# Default: 300
+# Currently unused: submit verifies attestation at most once per process, so the cache is never read again. Must be <= 86400. Env: ATTESTATION_CACHE_TTL
 # attestation_cache_ttl = 300
 
-# Warm prover HTTP service URL (optional).
-# When set, the operator sends proof requests to this service
-# instead of running the precompute binary locally.
-# Env var: PROVER_URL
-# Default: none (use local binary)
+# Maximum age of an attestation document on submit, seconds (1-3600). Env: ATTESTATION_FRESHNESS_SECS
+# attestation_freshness_secs = 600
+
+# --- Models ------------------------------------------------------------------
+
+# Model file used when no [[models]] entry is given, and by watch for dispute proofs. Env: MODEL_PATH
+# model_path = "./model.json"
+
+# --- Proving -----------------------------------------------------------------
+
+# Path to the precompute_proof binary (used when prover_url is not set). Env: PRECOMPUTE_BIN
+# precompute_bin = "precompute_proof"
+
+# Directory for pre-computed proofs. Env: PROOFS_DIR
+# proofs_dir = "./proofs"
+
+# Warm prover HTTP service; default none = run precompute_bin locally. Env: PROVER_URL
 # prover_url = "http://127.0.0.1:3000"
 
-# Port for the health/metrics HTTP server (used by the watch command).
-# Env var: METRICS_PORT
-# Default: 9090
+# Total timeout for prover HTTP requests, seconds. Env: PROVER_TIMEOUT_SECS
+# prover_timeout_secs = 300
+
+# Proof generation retries on failure, 0 = none (max 100). Env: MAX_PROOF_RETRIES
+# max_proof_retries = 3
+
+# Base delay between proof generation retries, seconds, doubled each time up to 16x (max 3600). Env: PROOF_RETRY_DELAY_SECS
+# proof_retry_delay_secs = 10
+
+# Directory with <circuit_hash>.json descriptions for local pre-verification; "" = disabled. Env: CIRCUIT_DESC_DIR
+# circuit_desc_dir = ""
+
+# Base directory of the append-only proof archive; "" = disabled. Env: PROOF_ARCHIVE_DIR
+# proof_archive_dir = ""
+
+# Currently unused. Generic retry attempts; default = max_proof_retries (max 100). Env: RETRY_MAX_ATTEMPTS
+# retry_max_attempts = 3
+
+# Currently unused. Generic retry base delay, ms (1-60000). Env: RETRY_BASE_DELAY_MS
+# retry_base_delay_ms = 1000
+
+# Currently unused. Generic retry delay cap, ms (>= retry_base_delay_ms, max 600000). Env: RETRY_MAX_DELAY_MS
+# retry_max_delay_ms = 30000
+
+# Currently unused. Prover retry count. Env: PROVER_MAX_RETRIES
+# prover_max_retries = 3
+
+# Currently unused. Prover retry base delay, seconds (> 0). Env: PROVER_RETRY_DELAY_SECS
+# prover_retry_delay_secs = 5
+
+# Currently unused. Prover retry delay cap, seconds (>= prover_retry_delay_secs). Env: PROVER_RETRY_MAX_DELAY_SECS
+# prover_retry_max_delay_secs = 300
+
+# --- Monitoring and alerts ---------------------------------------------------
+
+# Health/metrics port for watch and run; the --metrics-port flag wins. Env: METRICS_PORT
 # metrics_port = 9090
+
+# Health/metrics bind address; 127.0.0.1 = not reachable from other hosts. Env: METRICS_BIND_ADDR
+# metrics_bind_addr = "127.0.0.1"
+
+# Slack-compatible webhook for dispute events; default none. Carries a token: prefer the env var. Env: WEBHOOK_URL
+# webhook_url = "https://hooks.slack.com/services/YOUR/WEBHOOK/TOKEN"
+
+# Currently unused: the alert manager takes its escalation timeout from ALERT_CONFIG_JSON. 0 logs a warning. Env: ESCALATION_TIMEOUT_SECS
+# escalation_timeout_secs = 900
+
+# --- Model registry ----------------------------------------------------------
+# Default: none, which means one model named "default" at model_path.
+# [[models]] tables must come after every top-level key above.
+
+# [[models]]
+# Name used by the --model flag.
+# name = "default"
+# Path to the model file.
+# path = "./model.json"
+# Model format, e.g. auto, xgboost or lightgbm. Default: "auto". Currently unused: only the `models` command prints it, and only Config::validate_models (not called at startup) checks it.
+# model_format = "auto"
+# keccak256 of the model file (hex). Default: none. Checked only by Config::validate_models, which startup does not call.
+# model_hash = "0x..."

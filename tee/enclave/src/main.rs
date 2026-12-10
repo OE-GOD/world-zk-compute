@@ -2220,4 +2220,107 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(String::from_utf8_lossy(&bytes).contains("Invalid verifier_address"));
     }
+
+    mod properties {
+        use super::*;
+        use alloy_primitives::{Address, B256, U256};
+        use proptest::prelude::*;
+
+        /// The digest TEEMLVerifier.submitResult recovers the enclave from,
+        /// built here from the contract's definitions:
+        /// keccak256("\x19\x01" || domainSeparator || structHash)
+        fn contract_digest(
+            chain_id: u64,
+            verifier: Address,
+            model_hash: B256,
+            input_hash: B256,
+            result_hash: B256,
+        ) -> B256 {
+            let word = |b: &[u8]| {
+                let mut w = [0u8; 32];
+                w[32 - b.len()..].copy_from_slice(b);
+                w
+            };
+            let mut domain = Vec::new();
+            domain.extend_from_slice(
+                keccak256(
+                    b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+                )
+                .as_slice(),
+            );
+            domain.extend_from_slice(keccak256(b"TEEMLVerifier").as_slice());
+            domain.extend_from_slice(keccak256(b"1").as_slice());
+            domain.extend_from_slice(&U256::from(chain_id).to_be_bytes::<32>());
+            domain.extend_from_slice(&word(verifier.as_slice()));
+
+            let mut structure = Vec::new();
+            structure.extend_from_slice(
+                keccak256(b"TEEMLResult(bytes32 modelHash,bytes32 inputHash,bytes32 resultHash)")
+                    .as_slice(),
+            );
+            structure.extend_from_slice(model_hash.as_slice());
+            structure.extend_from_slice(input_hash.as_slice());
+            structure.extend_from_slice(result_hash.as_slice());
+
+            let mut digest = Vec::new();
+            digest.extend_from_slice(b"\x19\x01");
+            digest.extend_from_slice(keccak256(&domain).as_slice());
+            digest.extend_from_slice(keccak256(&structure).as_slice());
+            keccak256(&digest)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+
+            /// For any features and any verifier contract, named in the request
+            /// (checksummed or lower case) or configured, the attestation /infer
+            /// returns recovers to the enclave's address under the EIP-712
+            /// digest the contract computes.
+            #[test]
+            fn prop_infer_attestation_is_the_eip712_signature_the_contract_recovers(
+                features in prop::collection::vec(-100.0f64..100.0, 4),
+                verifier in any::<[u8; 20]>(),
+                configured in any::<bool>(),
+                lower_case in any::<bool>(),
+            ) {
+                let verifier = Address::from(verifier);
+                let state = if configured {
+                    test_app_state_with(None, Some(verifier))
+                } else {
+                    test_app_state()
+                };
+                let mut body = serde_json::json!({ "features": features });
+                if !configured {
+                    let named = if lower_case {
+                        format!("0x{}", hex::encode(verifier.as_slice()))
+                    } else {
+                        verifier.to_checksum(None)
+                    };
+                    body["verifier_address"] = named.into();
+                }
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let (status, bytes) =
+                    runtime.block_on(post_infer(state.clone(), &body.to_string()));
+                prop_assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+                let digest = contract_digest(
+                    state.attestor.chain_id(),
+                    verifier,
+                    hex_b256(&json["model_hash"]),
+                    hex_b256(&json["input_hash"]),
+                    hex_b256(&json["result_hash"]),
+                );
+                let sig_hex = json["attestation"].as_str().unwrap();
+                let sig_bytes =
+                    hex::decode(sig_hex.strip_prefix("0x").unwrap_or(sig_hex)).unwrap();
+                let sig = alloy_primitives::Signature::try_from(sig_bytes.as_slice()).unwrap();
+                let recovered = sig.recover_address_from_prehash(&digest).unwrap();
+                prop_assert_eq!(recovered, state.enclave_address);
+            }
+        }
+    }
 }

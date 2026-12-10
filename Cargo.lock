@@ -752,7 +752,7 @@ checksum = "fa186e560d523d196580c48bf00f1bf62e63041f28ecf276acc22f8b27bb9f53"
 dependencies = [
  "alloy-json-rpc",
  "auto_impl",
- "base64",
+ "base64 0.22.1",
  "derive_more",
  "futures",
  "futures-utils-wasm",
@@ -928,6 +928,7 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -1723,7 +1724,7 @@ checksum = "edca88bc138befd0323b20752846e6587272d3b03b0343c8ea28a6f819e6e71f"
 dependencies = [
  "async-trait",
  "axum-core",
- "base64",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http 1.4.0",
@@ -1806,6 +1807,12 @@ name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
+name = "base64"
+version = "0.21.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
@@ -3209,6 +3216,7 @@ name = "health-aggregator"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -3440,7 +3448,7 @@ version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96547c2556ec9d12fb1578c4eaf448b04993e7fb79cbaad930a656880a6bdfa0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -4276,7 +4284,7 @@ version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "serde_core",
 ]
 
@@ -4561,6 +4569,7 @@ dependencies = [
  "chrono",
  "hex",
  "k256",
+ "proptest",
  "rand_core 0.6.4",
  "reqwest",
  "rusqlite",
@@ -4888,7 +4897,7 @@ version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "bytes",
  "encoding_rs",
  "futures-core",
@@ -5120,6 +5129,15 @@ dependencies = [
  "rustls-pki-types",
  "schannel",
  "security-framework",
+]
+
+[[package]]
+name = "rustls-pemfile"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c74cae0a4cf6ccbbf5f359f08efdf8ee7e1dc532573bf0db71968cb56b1448c"
+dependencies = [
+ "base64 0.21.7",
 ]
 
 [[package]]
@@ -5474,7 +5492,7 @@ version = "3.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "381b283ce7bc6b476d903296fb59d0d36633652b633b27f64db4fb46dcbfc3b9"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "chrono",
  "hex",
  "indexmap 1.9.3",
@@ -5742,6 +5760,8 @@ dependencies = [
  "once_cell",
  "paste",
  "percent-encoding",
+ "rustls 0.21.12",
+ "rustls-pemfile 1.0.4",
  "serde",
  "serde_json",
  "sha2",
@@ -5752,6 +5772,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots 0.25.4",
 ]
 
 [[package]]
@@ -5800,7 +5821,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5afe4c38a9b417b6a9a5eeffe7235d0a106716495536e7727d1c7f4b1ff3eba6"
 dependencies = [
  "atoi",
- "base64",
+ "base64 0.22.1",
  "bitflags 2.11.0",
  "byteorder",
  "bytes",
@@ -5842,7 +5863,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1dbb157e65f10dbe01f729339c06d239120221c9ad9fa0ba8408c4cc18ecf21"
 dependencies = [
  "atoi",
- "base64",
+ "base64 0.22.1",
  "bitflags 2.11.0",
  "byteorder",
  "crc",
@@ -6042,8 +6063,9 @@ dependencies = [
  "alloy-signer-local",
  "aws-nitro-enclaves-nsm-api",
  "axum",
- "base64",
+ "base64 0.22.1",
  "hex",
+ "proptest",
  "secrecy",
  "serde",
  "serde_bytes",
@@ -6077,6 +6099,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "ipnet",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6099,7 +6122,7 @@ dependencies = [
  "alloy",
  "anyhow",
  "axum",
- "base64",
+ "base64 0.22.1",
  "ciborium",
  "clap",
  "der 0.7.10",
@@ -6107,6 +6130,7 @@ dependencies = [
  "flate2",
  "hex",
  "p384",
+ "proptest",
  "reqwest",
  "secrecy",
  "serde",
@@ -6131,6 +6155,7 @@ version = "0.1.0"
 dependencies = [
  "alloy",
  "anyhow",
+ "proptest",
  "tee-events",
 ]
 
@@ -6979,6 +7004,12 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f20c57d8d7db6d3b86154206ae5d8fba62dd39573114de97c2cb0578251f8e1"
+
+[[package]]
+name = "webpki-roots"
 version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
@@ -7328,7 +7359,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08db1edfb05d9b3c1542e521aea074442088292f00b5f28e435c714a98f85031"
 dependencies = [
  "assert-json-diff",
- "base64",
+ "base64 0.22.1",
  "deadpool",
  "futures",
  "http 1.4.0",
@@ -7441,6 +7472,7 @@ dependencies = [
  "criterion",
  "hex",
  "prometheus",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -7456,6 +7488,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "colored",
+ "proptest",
  "reqwest",
  "serde_json",
  "tokio",
@@ -7646,6 +7679,7 @@ dependencies = [
  "criterion",
  "flate2",
  "hex",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -7661,9 +7695,10 @@ dependencies = [
  "axum-server",
  "getrandom 0.2.17",
  "hex",
+ "proptest",
  "rcgen",
  "rustls 0.23.37",
- "rustls-pemfile",
+ "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
  "tokio",

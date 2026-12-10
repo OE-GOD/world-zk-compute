@@ -167,6 +167,9 @@ jobs:
       - name: Test
         run: cargo test --manifest-path examples/xgboost-remainder/Cargo.toml
 
+      - name: Test the vendored Remainder shared-types crate
+        run: cargo test --manifest-path examples/xgboost-remainder/Cargo.toml -p shared-types
+
   # ── gnark Groth16 wrapper ───────────────────────────────────────────────
 
   gnark:

@@ -1499,4 +1499,31 @@ mod tests {
         );
         assert!(file_names(&proofs).is_empty());
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// The log preview of a response body never panics, whatever the
+            /// characters and the limit: it is the longest prefix of at most
+            /// `max` bytes that ends on a character boundary.
+            #[test]
+            fn prop_body_preview_is_longest_prefix_on_a_char_boundary(
+                body in "\\PC{0,120}",
+                max in 0usize..300,
+            ) {
+                let preview = body_preview(&body, max);
+                prop_assert!(body.starts_with(preview));
+                prop_assert!(preview.len() <= max);
+                if body.len() <= max {
+                    prop_assert_eq!(preview, body.as_str());
+                } else {
+                    // The next character would not fit
+                    let next = body[preview.len()..].chars().next().unwrap();
+                    prop_assert!(preview.len() + next.len_utf8() > max);
+                }
+            }
+        }
+    }
 }

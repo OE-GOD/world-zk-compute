@@ -21,9 +21,11 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- /* The prover serves Prometheus metrics (GET /metrics on
+             prover.port); these keys win over any same-named keys in the
+             global podAnnotations. */}}
+        {{- $promAnnotations := dict "prometheus.io/scrape" "true" "prometheus.io/port" (toString .Values.prover.port) "prometheus.io/path" "/metrics" }}
+        {{- toYaml (merge $promAnnotations (deepCopy (.Values.podAnnotations | default dict))) | nindent 8 }}
       labels:
         {{- include "worldzk.labels" . | nindent 8 }}
         {{- include "worldzk.selectorLabels" . | nindent 8 }}
@@ -53,13 +55,17 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "worldzk.configMapName" . }}
-          {{- if .Values.prover.env }}
           env:
+            # The image defaults HEALTH_PORT to 9090; serve /health and
+            # /metrics on the port the container port and probes use.
+            - name: HEALTH_PORT
+              value: {{ .Values.prover.port | quote }}
             {{- range $key, $value := .Values.prover.env }}
+            {{- if ne $key "HEALTH_PORT" }}{{/* set from prover.port above */}}
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
-          {{- end }}
+            {{- end }}
           {{- with .Values.prover.resources }}
           resources:
             {{- toYaml . | nindent 12 }}

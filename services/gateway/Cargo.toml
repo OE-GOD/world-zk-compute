@@ -28,3 +28,4 @@ hex = "0.4"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 wiremock = "0.6"
+proptest = "1.10"

@@ -87,14 +87,30 @@ async fn upload_input(
 
     let size = body.len();
     // A failed write must not be answered with a digest: the uploader would
-    // take the input as stored, and it would be gone after a restart.
-    let digest = state.store.put(request_id, body.to_vec()).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "Failed to store input".to_string(),
-            }),
-        )
+    // take the input as stored, and it would be gone after a restart. A put
+    // waits for any other put and writes files, so it runs on the blocking
+    // pool, not on a runtime worker.
+    let put_state = state.clone();
+    let stored =
+        tokio::task::spawn_blocking(move || put_state.store.put(request_id, body.to_vec()))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    let digest = stored.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::StorageFull {
+            (
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(ErrorResponse {
+                    error: "Input store is full".to_string(),
+                }),
+            )
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Failed to store input".to_string(),
+                }),
+            )
+        }
     })?;
 
     info!(
@@ -162,15 +178,20 @@ async fn fetch_input(
         })?;
     }
 
-    // Step 3: Retrieve input data
-    let stored = state.store.get(request_id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
-                error: format!("No input stored for request {}", request_id),
-            }),
-        )
-    })?;
+    // Step 3: Retrieve input data (a file read in file-backed mode)
+    let get_state = state.clone();
+    let stored = tokio::task::spawn_blocking(move || get_state.store.get(request_id))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ErrorResponse {
+                    error: format!("No input stored for request {}", request_id),
+                }),
+            )
+        })?;
 
     info!(
         "Input served: request_id={}, prover={}, size={}",
@@ -190,8 +211,99 @@ async fn fetch_input(
 /// Health check
 /// GET /health
 async fn health_check(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    // In file-backed mode this lists the storage directory.
+    let inputs_stored = tokio::task::spawn_blocking(move || state.store.len())
+        .await
+        .unwrap_or(0);
     Json(HealthResponse {
         status: "healthy".to_string(),
-        inputs_stored: state.store.len(),
+        inputs_stored,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use std::time::{Duration, Instant};
+    use tower::util::ServiceExt;
+
+    fn state_with(store: store::InputStore) -> Arc<AppState> {
+        Arc::new(AppState {
+            store,
+            rpc_url: "http://localhost:8545".to_string(),
+            engine_address: Address::ZERO,
+            skip_chain_verification: true,
+        })
+    }
+
+    fn upload(request_id: u64, data: &[u8]) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/inputs/{}/upload", request_id))
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(data.to_vec()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_upload_past_the_memory_limit_answers_507() {
+        let app = build_app(state_with(store::InputStore::new().with_memory_limit(1000)));
+        let resp = app.clone().oneshot(upload(1, &[1; 500])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app.oneshot(upload(2, &[2; 500])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(err.error, "Input store is full");
+    }
+
+    /// An upload waiting for another put waits on the blocking pool: on this
+    /// single-threaded runtime other requests are still answered meanwhile.
+    #[tokio::test]
+    async fn test_upload_waiting_for_a_put_does_not_block_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            state_with(store::InputStore::with_storage_dir(dir.path().to_path_buf()).unwrap());
+        let app = build_app(state.clone());
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let _held = state.store.hold_puts();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(1500));
+            })
+        };
+        locked_rx.recv().unwrap();
+
+        let start = Instant::now();
+        let waiting = tokio::spawn(app.clone().oneshot(upload(9, b"input")));
+        // Let the upload start and wait for the put lock.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let health = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert!(
+            start.elapsed() < Duration::from_millis(1000),
+            "the waiting upload held the runtime for {:?}",
+            start.elapsed()
+        );
+
+        assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
+        holder.join().unwrap();
+        assert_eq!(state.store.get(9).unwrap().data, b"input");
+    }
 }

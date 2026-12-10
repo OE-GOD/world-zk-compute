@@ -150,9 +150,14 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
 
       - name: Build contracts (Slither needs compiled artifacts)
+        # Slither runs out of recursion depth on the generated 2 MB
+        # DAGRemainderGroth16Verifier.sol (nothing in src/ imports it), and
+        # filter_paths only hides results, so leave it, test/ and script/ out of
+        # the build Slither reads.
         run: |
           cd contracts
-          forge build
+          forge build --build-info --out out-slither \
+            --skip "*/test/**" --skip "*/script/**" --skip "*/DAGRemainderGroth16Verifier.sol"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -160,7 +165,9 @@ jobs:
           python-version: '3.12'
 
       - name: Install Slither
-        run: pip install slither-analyzer
+        # Pinned: 0.11 replaced --fail-on <level> with --fail-high etc. and wants
+        # filter_paths as one comma-separated string.
+        run: pip install slither-analyzer==0.11.6 crytic-compile==0.4.2
 
       - name: Run Slither (fail on high severity + checklist report)
         id: slither-check
@@ -168,7 +175,8 @@ jobs:
           cd contracts
           slither . \
             --config-file slither.config.json \
-            --fail-on high \
+            --ignore-compile --foundry-out-directory out-slither \
+            --fail-high \
             --checklist \
             2>&1 | tee slither-report.md
           exit_code=${PIPESTATUS[0]}
@@ -183,6 +191,7 @@ jobs:
           cd contracts
           slither . \
             --config-file slither.config.json \
+            --ignore-compile --foundry-out-directory out-slither \
             --sarif slither-results.sarif \
             2>&1 || true
 

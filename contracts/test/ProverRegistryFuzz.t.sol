@@ -147,12 +147,11 @@ contract ProverRegistryFuzzTest is Test {
     // ========================================================================
 
     /// @notice Fuzz slashing with random slash basis points and stake.
-    ///         The constructor does not cap slashBasisPoints, so rates above 10000
-    ///         reach the clamp in slash(). Checks that stake never grows, a rate
-    ///         at or above 10000 takes the whole stake, totalStaked stays
-    ///         consistent, and the prover is deactivated below minimum stake.
+    ///         Rates go up to the 5000 bps cap. Checks that stake never grows,
+    ///         totalStaked stays consistent, and the prover is deactivated
+    ///         below minimum stake.
     function testFuzz_slashDoesNotUnderflow(uint256 slashBps, uint256 stake) public {
-        slashBps = bound(slashBps, 1, 20000);
+        slashBps = bound(slashBps, 1, 5000);
         stake = bound(stake, MIN_STAKE, 1_000_000 ether);
 
         address prover = address(0xBEEF);
@@ -179,11 +178,6 @@ contract ProverRegistryFuzzTest is Test {
             token.balanceOf(deployer), deployerBalBefore + expectedSlash, "slashed funds should go to owner/treasury"
         );
 
-        if (slashBps >= 10000) {
-            assertEq(p.stake, 0, "slash at or above 10000 bps should take the whole stake");
-            assertFalse(fuzzRegistry.isActive(prover), "prover should be deactivated after losing the whole stake");
-        }
-
         assertEq(fuzzRegistry.isActive(prover), expectedRemaining >= MIN_STAKE, "active iff stake >= minStake");
     }
 
@@ -191,12 +185,11 @@ contract ProverRegistryFuzzTest is Test {
     // Fuzz Test 4: Multiple slashes never underflow
     // ========================================================================
 
-    /// @notice Slash a prover several times with a random rate (up to 20000 bps) and stake.
-    ///         Each slash must take min(stake * bps / 10000, stake); the prover is
-    ///         deactivated once stake falls below minimum, and a rate at or above
-    ///         10000 leaves zero stake.
+    /// @notice Slash a prover several times with a random rate (up to the 5000 bps cap) and stake.
+    ///         Each slash must take stake * bps / 10000; the prover is
+    ///         deactivated once stake falls below minimum.
     function testFuzz_multipleSlashesNeverUnderflow(uint256 slashBps, uint256 stake, uint8 slashCount) public {
-        slashBps = bound(slashBps, 500, 20000);
+        slashBps = bound(slashBps, 500, 5000);
         stake = bound(stake, MIN_STAKE, 1000 ether);
         slashCount = uint8(bound(slashCount, 1, 20));
 
@@ -220,11 +213,6 @@ contract ProverRegistryFuzzTest is Test {
         ProverRegistry.Prover memory finalP = fuzzRegistry.getProver(prover);
         assertEq(finalP.stake, expectedStake, "final stake should match expected");
         assertEq(fuzzRegistry.totalStaked(), finalP.stake, "totalStaked should match prover's remaining stake");
-
-        if (slashBps >= 10000) {
-            assertEq(finalP.stake, 0, "slash at or above 10000 bps should leave zero stake");
-            assertFalse(fuzzRegistry.isActive(prover), "prover should be deactivated with zero stake");
-        }
     }
 
     // ========================================================================

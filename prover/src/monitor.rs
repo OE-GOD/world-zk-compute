@@ -1169,18 +1169,14 @@ async fn download_program_elf(url: &str) -> anyhow::Result<Vec<u8>> {
         let ipfs_client = IpfsClient::new(IpfsConfig::default())?;
         ipfs_client.fetch(url).await
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        // HTTP(S) download with retry
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120)) // 2 min timeout for large ELFs
-            .build()?;
-
-        let response = client.get(url).send().await?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("HTTP error downloading ELF: {}", response.status());
-        }
-
-        Ok(response.bytes().await?.to_vec())
+        // The URL comes from the program registry: checked before any
+        // request, 2 min timeout for large ELFs, size capped
+        crate::validation::fetch_checked_url(
+            url,
+            Duration::from_secs(120),
+            crate::validation::max_fetch_size(),
+        )
+        .await
     } else if url.starts_with("data:") {
         // Data URL (base64 encoded)
         parse_data_url(url)
@@ -1215,12 +1211,14 @@ async fn fetch_input_smart(url: &str, ipfs_client: &Arc<IpfsClient>) -> anyhow::
         // Use multi-gateway IPFS client
         ipfs_client.fetch(url).await
     } else if url.starts_with("http://") || url.starts_with("https://") {
-        // HTTP fetch with retry
-        let response = reqwest::get(url).await?;
-        if !response.status().is_success() {
-            anyhow::bail!("HTTP error: {}", response.status());
-        }
-        Ok(response.bytes().await?.to_vec())
+        // The URL comes from the request: checked before any request, with
+        // the prefetcher's 30 s timeout, size capped
+        crate::validation::fetch_checked_url(
+            url,
+            Duration::from_secs(30),
+            crate::validation::max_fetch_size(),
+        )
+        .await
     } else if url.starts_with("data:") {
         // Data URL
         parse_data_url(url)
@@ -2616,25 +2614,63 @@ mod tests {
         assert_eq!(processor.proof_cache.memory_len().await, 0);
     }
 
-    #[tokio::test]
-    async fn test_program_download_from_http_gateway_url() {
-        let cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
-        let content_path = format!("/ipfs/{cid}");
-        let addr = serve_http(move |request| {
-            if request.path == content_path {
-                (200, b"program bytes".to_vec())
-            } else {
-                (404, Vec::new())
-            }
+    /// A local server that counts the requests it gets
+    async fn serve_counting() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = requests.clone();
+        let addr = serve_http(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (200, b"program bytes".to_vec())
         })
         .await;
+        (addr, requests)
+    }
 
-        // An http(s) URL of a gateway is fetched as it is, not handed to the
-        // IPFS client as if it were a CID
-        let elf = download_program_elf(&format!("http://{addr}/ipfs/{cid}"))
-            .await
-            .unwrap();
-        assert_eq!(elf, b"program bytes");
+    fn assert_refused_by_url_check(err: &anyhow::Error) {
+        assert!(
+            matches!(
+                err.downcast_ref::<crate::validation::ValidationError>(),
+                Some(crate::validation::ValidationError::InvalidUrl(_))
+                    | Some(crate::validation::ValidationError::SsrfBlocked(_))
+            ),
+            "expected a URL check error, got {err}"
+        );
+    }
+
+    /// A program URL from the registry that names an internal host, or uses
+    /// http, is refused before any request is made. An http(s) URL of a
+    /// gateway is taken as an http(s) URL, not handed to the IPFS client as
+    /// if it were a CID.
+    #[tokio::test]
+    async fn test_program_url_to_internal_host_is_not_fetched() {
+        let cid = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+        let (addr, requests) = serve_counting().await;
+
+        for url in [
+            format!("http://{addr}/ipfs/{cid}"),
+            format!("https://{addr}/program.elf"),
+        ] {
+            let err = download_program_elf(&url).await.unwrap_err();
+            assert_refused_by_url_check(&err);
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An input URL from a request that names an internal host, or uses
+    /// http, is refused before any request is made
+    #[tokio::test]
+    async fn test_input_url_to_internal_host_is_not_fetched() {
+        let (addr, requests) = serve_counting().await;
+        let ipfs = Arc::new(IpfsClient::new(IpfsConfig::default()).unwrap());
+
+        for url in [
+            format!("http://{addr}/input"),
+            format!("https://{addr}/input"),
+        ] {
+            let err = fetch_input_smart(&url, &ipfs).await.unwrap_err();
+            assert_refused_by_url_check(&err);
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

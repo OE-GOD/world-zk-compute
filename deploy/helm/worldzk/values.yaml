@@ -10,7 +10,8 @@ global:
   logLevel: "info"
   # -- TEE enclave service URL
   enclaveUrl: "http://worldzk-enclave:8080"
-  # -- Event polling interval in seconds
+  # -- Indexer event polling interval in seconds (POLL_INTERVAL_SECS; the
+  # operator does not read it and polls every 5 s)
   pollIntervalSecs: "12"
 
 # -- Operator component configuration
@@ -377,6 +378,9 @@ secrets:
   enclavePrivateKey: ""
   # -- TEE verifier contract address (can also be set via global.contractAddress)
   teeVerifierAddress: ""
+  # -- Postgres connection URL for the indexer (stored as DATABASE_URL; read when indexer.postgres.enabled).
+  # Add ?sslmode=require (or verify-full) so the connection cannot fall back to plaintext.
+  databaseUrl: ""
 
 # -- Service account configuration
 serviceAccount:

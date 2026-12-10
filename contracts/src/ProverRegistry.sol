@@ -141,6 +141,7 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
     error NoStakeToWithdraw();
     error InvalidSecret();
     error SameBlockReveal();
+    error RevealTooLate();
     error RequestAlreadyFulfilled();
     error RequestNotFound();
     error NoActiveProvers();
@@ -154,6 +155,7 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
     constructor(address _stakingToken, uint256 _minStake, uint256 _slashBasisPoints) Ownable(msg.sender) {
         stakingToken = IERC20(_stakingToken);
         minStake = _minStake;
+        if (_slashBasisPoints > MAX_SLASH_BASIS_POINTS) revert SlashBasisPointsTooHigh();
         slashBasisPoints = _slashBasisPoints;
     }
 
@@ -376,6 +378,7 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
     }
 
     /// @notice Fulfill a commit-reveal prover selection by revealing the secret
+    /// @dev Must be sent 2 to 257 blocks after the request (SameBlockReveal / RevealTooLate).
     /// @param requestId The ID of the selection request from requestProverSelection
     /// @param secret The preimage of the commitment (keccak256(secret) must equal the stored commitment)
     /// @return prover The selected prover address
@@ -384,7 +387,12 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
         if (req.requester == address(0)) revert RequestNotFound();
         if (req.fulfilled) revert RequestAlreadyFulfilled();
         if (keccak256(abi.encodePacked(secret)) != req.commitment) revert InvalidSecret();
-        if (block.number <= req.blockNumber) revert SameBlockReveal();
+        // The seed uses blockhash(commit block + 1). It reads as zero in that block itself
+        // and more than 256 blocks later, which would leave the seed known at commit time
+        // and the selection up to the requester; so reveal 2 to 257 blocks after the commit.
+        // The requester can still decline to reveal (see _weightedSelect).
+        if (block.number <= req.blockNumber + 1) revert SameBlockReveal();
+        if (block.number > req.blockNumber + 257) revert RevealTooLate();
 
         uint256 count = activeProvers.length;
         if (count == 0) revert NoActiveProvers();
@@ -559,6 +567,12 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
     /// @dev Weighted random selection among active provers based on stake * reputation
     /// @param seed Random seed
     /// @return selected The selected prover address
+    /// @dev Not unbiasable randomness. selectProver takes any seed the caller gives it. In
+    ///      fulfillProverSelection the seed mixes the committed secret with a block hash the
+    ///      requester cannot know at commit time, but a requester who dislikes the outcome
+    ///      can decline to reveal and request again. Slither's weak-prng finding stands for
+    ///      that reason; it is suppressed here so CI can fail on other high findings.
+    // slither-disable-start weak-prng
     function _weightedSelect(uint256 seed) internal view returns (address selected) {
         uint256 count = activeProvers.length;
 
@@ -590,6 +604,7 @@ contract ProverRegistry is ReentrancyGuard, Ownable2Step, Pausable {
 
         return activeProvers[count - 1];
     }
+    // slither-disable-end weak-prng
 
     function _activateProver(address prover) internal {
         Prover storage p = provers[prover];

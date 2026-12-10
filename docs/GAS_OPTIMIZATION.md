@@ -174,7 +174,7 @@ At 0.1% dispute rate: ~502K gas ($0.13 at 0.1 gwei).
 The ZK figure is `eth_estimateGas` for `verifyDAGProof` on the phase1a fixture, on a local Anvil chain
 (198,259,338). The "Arb" and "L1" rows for the ZK path are price conversions only: `RemainderVerifier`
 (136,142 bytes) is over the 24,576-byte contract size limit of Ethereum, Arbitrum and World Chain and
-cannot be deployed there. In batched mode the largest of the 15 transactions uses 31.7M gas.
+cannot be deployed there. In batched mode the largest of the 19 transactions uses 27.7M gas.
 
 The TEE path is designed so ZK is only triggered during disputes. At dispute rates below
 about 0.15% (304K / 198M), the TEE path dominates total cost; above that, the ZK share is larger.
@@ -210,7 +210,7 @@ cd contracts
 forge test --match-contract GasProfileTest -vv         # Key operations (the figures in section 1)
 forge test --gas-report --match-contract GasProfile   # Per-function report (implementation frame only; lower figures)
 forge snapshot --match-contract GasProfile             # Regression tracking
-forge test --match-test test_dag_batch_gas_per_batch -vv  # DAG batch gas (currently fails: asserts every step is under 30M)
+forge test --match-test test_dag_batch_gas_per_batch -vv  # DAG batch gas (asserts every step is under 30M)
 ```
 
 ## References

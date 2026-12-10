@@ -49,5 +49,6 @@ clap = { version = "4.0", features = ["derive", "env"] }
 dotenvy = "0.15"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3.10"
 tower = { version = "0.5", features = ["util"] }

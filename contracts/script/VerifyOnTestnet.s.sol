@@ -24,7 +24,7 @@ import "../src/remainder/GKRDAGVerifier.sol";
 ///     FIXTURE_PATH — path to fixture JSON (default: test/fixtures/phase1a_dag_fixture.json)
 ///     VERIFY_MODE  — "direct" | "batch" (default: direct)
 contract VerifyOnTestnet is Script {
-    uint256 constant LAYERS_PER_BATCH = 8;
+    uint256 constant LAYERS_PER_BATCH = 6;
 
     struct Fixture {
         bytes proofHex;

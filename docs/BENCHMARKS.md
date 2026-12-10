@@ -68,10 +68,10 @@ verification to ~630ms.
 
 | Verification Path | Gas | Target Chain |
 |---|---|---|
-| Direct GKR (Solidity) | ~254M | L2 (exceeds L1 limit) |
-| Multi-tx batch | ~17-28M/tx | L1 (15 txs) |
-| Stylus WASM | ~5-25M | Arbitrum |
-| Stylus + Groth16 | ~3-6M | Arbitrum |
+| Direct GKR (Solidity) | about 198M | L2 (exceeds L1 limit) |
+| Multi-tx batch | 8.6-27.7M/tx (measured, Anvil) | Chains with a 30M per-tx limit (19 txs + optional cleanup); most steps exceed mainnet's 16.8M per-tx cap |
+| Stylus WASM | ~5-25M (estimate, not measured) | Arbitrum |
+| Stylus + Groth16 | ~3-6M (estimate, not measured) | Arbitrum |
 
 ## Verifier API Performance
 
@@ -162,8 +162,9 @@ depending on hardware. For an XGBoost model with a ~2-4s total prove time, this 
 
 ```bash
 # Start warm prover
-cargo run --release -p xgboost-remainder -- \
-  --model models/sample_model.json --serve --port 8080
+cd examples/xgboost-remainder
+cargo run --release -- \
+  --model sample_model.json --serve --port 8080
 
 # Cold request (first proof -- includes any lazy init)
 time curl -s -X POST localhost:8080/prove/bundle \

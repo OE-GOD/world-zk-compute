@@ -76,3 +76,29 @@ func TestDecomposeECOpsRejectsMalformedNumbers(t *testing.T) {
 		t.Fatal("a malformed scalar was accepted")
 	}
 }
+
+func TestDecomposeECOpsRejectsMissingPoints(t *testing.T) {
+	_, _, g, _ := bn254.Generators()
+	p := ecPointJSON(g)
+	cases := map[string]ECOp{
+		"mul without point":  {Type: "mul", Scalar: "0x1", Result: &p},
+		"mul without result": {Type: "mul", Point: &p, Scalar: "0x1"},
+		"add without point1": {Type: "add", Point2: &p, Result: &p},
+		"add without point2": {Type: "add", Point1: &p, Result: &p},
+		"add without result": {Type: "add", Point1: &p, Point2: &p},
+	}
+	for name, op := range cases {
+		if _, _, err := decomposeECOps([]ECOp{op}); err == nil {
+			t.Fatalf("%s: want an error, got none", name)
+		}
+	}
+}
+
+func TestDecomposeECOpsRejectsUnknownOpType(t *testing.T) {
+	_, _, g, _ := bn254.Generators()
+	p := ecPointJSON(g)
+	ops := []ECOp{{Type: "pairing", Point: &p, Scalar: "0x1", Result: &p}}
+	if _, _, err := decomposeECOps(ops); err == nil {
+		t.Fatal("an unknown EC operation type was accepted")
+	}
+}

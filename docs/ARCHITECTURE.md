@@ -176,8 +176,8 @@ hybrid mode where expensive EC operations are wrapped in a succinct proof.
 
 Key libraries:
 - `GKRDAGVerifier.sol` -- DAG circuit verification (multi-layer, multi-claim)
-- `DAGBatchVerifier.sol` -- Multi-tx batched verification (15 transactions
-  for 88-layer XGBoost, each under 30M gas)
+- `DAGBatchVerifier.sol` -- Multi-tx batched verification (19 transactions
+  plus an optional cleanup for 88-layer XGBoost, each measured under 30M gas)
 - `PoseidonSponge.sol` -- Poseidon hash (Fiat-Shamir transcript)
 - `HyraxVerifier.sol` -- Hyrax polynomial commitment verification
 - `SumcheckVerifier.sol` -- Sumcheck protocol verification
@@ -267,8 +267,8 @@ The GKR+Hyrax proof is ABI-encoded and contains:
 | `submitResult()` | ~50K | ECDSA verification + storage |
 | `challenge()` | ~50K | Bond escrow + storage update |
 | `finalize()` | ~30K | Stake return |
-| `resolveDispute()` | ~254M | Full GKR DAG proof (needs Arbitrum or batching) |
-| Batch verify (15 txs) | ~13-28M each | Fits within 30M block gas limit |
+| `resolveDispute()` | about 198M | Full GKR DAG proof (needs Arbitrum or batching) |
+| Batch verify (19 txs + optional cleanup) | 8.6-27.7M each (measured, Anvil) | Fits within 30M block gas limit |
 | Groth16 hybrid | ~51M | Groth16 verification of EC checks |
 
 ## Sepolia Testnet Deployment Topology

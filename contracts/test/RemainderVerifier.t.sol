@@ -1281,7 +1281,7 @@ contract FiatShamirBridgeTest is Test {
         // Squeeze intermediate challenge
         uint256 challenge = PoseidonSponge.squeeze(sponge);
 
-        // From transcript_trace.json: after_circuit_hash_and_public_inputs
+        // From transcript_trace.log: after_circuit_hash_and_public_inputs
         assertEq(
             challenge,
             0x25386983a875cb8fab4670ee4a8edec51c642529a20fbaea97edb9d06004b066,
@@ -1320,7 +1320,7 @@ contract FiatShamirBridgeTest is Test {
         // Squeeze first challenge
         uint256 challenge = PoseidonSponge.squeeze(sponge);
 
-        // From transcript_trace.json: first_challenge_for_output_claim
+        // From transcript_trace.log: first_challenge_for_output_claim
         assertEq(
             challenge, 0x0d913ea20ccbceea7bb452e44f2b1e1bfd9efe3dca6898d297d23a2b22ea57ad, "first FS challenge mismatch"
         );
@@ -4996,11 +4996,11 @@ contract DAGBatchVerifierTest is Test, DeployRemainderVerifierHelper {
             verifier.getDAGBatchSession(sessionId);
         assertEq(storedHash, circuitHash, "stored circuit hash");
         assertEq(nextBatch, 0, "nextBatch after start (no compute done)");
-        // 88 compute layers / 8 per batch = 11 batches
-        assertEq(totalBatches, 11, "totalBatches for 88 layers");
+        // 88 compute layers / 6 per batch = 15 batches (ceil)
+        assertEq(totalBatches, 15, "totalBatches for 88 layers");
         assertFalse(finalized, "not finalized yet");
 
-        // Continue batches 0..10 (all compute via continue)
+        // Continue batches 0..14 (all compute via continue)
         for (uint256 i = 0; i < totalBatches; i++) {
             verifier.continueDAGBatchVerify(sessionId, proofHex, publicInputsHex, gensHex);
 
@@ -5236,10 +5236,11 @@ contract DAGBatchVerifierTest is Test, DeployRemainderVerifierHelper {
     // ========================================================================
 
     /// @notice Gas profile for each batch. Logs gas per step and enforces all < 30M.
-    /// Current gas profile (88-layer XGBoost circuit, LAYERS_PER_BATCH=8, GROUPS_PER_FINALIZE_BATCH=16):
-    ///   Start:    ~14M (transcript setup + proof decode + storage writes, NO compute)
-    ///   Continue: ~13-28M (proof decode + 8 layers + storage read/write)
-    ///   Finalize: ~28M per call (proof decode + 16 eval groups + bindings reconstruction)
+    /// Measured gas in this test (phase1a fixture, 88 layers, LAYERS_PER_BATCH=6, GROUPS_PER_FINALIZE_BATCH=16):
+    ///   Start:    20,142,042 (transcript setup + proof decode + storage writes, NO compute)
+    ///   Continue: largest 29,302,222 (batch 0; proof decode + up to 6 layers + storage read/write)
+    ///   Finalize: largest 28,628,801 (proof decode + up to 16 eval groups + bindings reconstruction)
+    /// With LAYERS_PER_BATCH=7, batch 0 measures 30,918,552 here and the test fails.
     function test_dag_batch_gas_per_batch() public {
         uint256 gasBefore = gasleft();
         bytes32 sessionId = verifier.startDAGBatchVerify(proofHex, circuitHash, publicInputsHex, gensHex);
@@ -5416,6 +5417,17 @@ contract EventTestMockStylusVerifier {
     }
 }
 
+/// @notice Mock Stylus verifier that returns false
+contract EventTestMockStylusVerifierFalse {
+    function verifyDagProof(bytes calldata, bytes calldata, bytes calldata, bytes calldata)
+        external
+        pure
+        returns (bool)
+    {
+        return false;
+    }
+}
+
 /// @title DAGProofVerifiedEventTest
 /// @notice Tests that DAGProofVerified events are emitted by verifyDAGProof,
 ///         verifyDAGWithGroth16, and verifyDAGProofStylus.
@@ -5571,6 +5583,44 @@ contract DAGProofVerifiedEventTest is Test, DeployRemainderVerifierHelper {
 
         bool valid = verifier.verifyDAGProofStylus(proof, circuitHash, "", "");
         assertTrue(valid, "Stylus verification should succeed");
+    }
+
+    /// @notice When the Stylus verifier returns false, the event must carry valid = false
+    function test_verifyDAGProofStylus_false_emits_valid_false() public {
+        bytes32 circuitHash = bytes32(uint256(0xABCE));
+        GKRDAGVerifier.DAGCircuitDescription memory desc;
+        desc.numComputeLayers = 2;
+        desc.numInputLayers = 1;
+        desc.layerTypes = new uint8[](2);
+        desc.numSumcheckRounds = new uint256[](2);
+        desc.numSumcheckRounds[0] = 3;
+        desc.numSumcheckRounds[1] = 3;
+        desc.atomOffsets = new uint256[](3);
+        desc.atomOffsets[1] = 1;
+        desc.atomOffsets[2] = 2;
+        desc.atomTargetLayers = new uint256[](2);
+        desc.atomTargetLayers[0] = 1;
+        desc.atomTargetLayers[1] = 2;
+        desc.ptOffsets = new uint256[](3);
+        desc.ptData = new uint256[](0);
+        desc.inputIsCommitted = new bool[](1);
+        desc.inputIsCommitted[0] = true;
+        desc.atomCommitIdxs = new uint256[](2);
+        desc.oracleProductOffsets = new uint256[](3);
+        desc.oracleResultIdxs = new uint256[](0);
+        desc.oracleExprCoeffs = new uint256[](0);
+
+        verifier.registerDAGCircuit(circuitHash, abi.encode(desc), "stylus-false-event-test", bytes32(0));
+        verifier.setDAGStylusVerifier(circuitHash, address(new EventTestMockStylusVerifierFalse()));
+
+        // forge-lint: disable-next-line(unsafe-typecast)
+        bytes memory proof = abi.encodePacked(bytes4("REM1"), bytes32(0));
+
+        vm.expectEmit(true, false, false, true);
+        emit DAGProofVerified(circuitHash, false, "stylus");
+
+        bool valid = verifier.verifyDAGProofStylus(proof, circuitHash, "", "");
+        assertFalse(valid, "Stylus verification should return false");
     }
 }
 

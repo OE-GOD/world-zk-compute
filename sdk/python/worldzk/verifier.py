@@ -35,7 +35,7 @@ from .abi import DAG_BATCH_VERIFIER_ABI
 
 logger = logging.getLogger(__name__)
 
-LAYERS_PER_BATCH = 8
+LAYERS_PER_BATCH = 6
 GROUPS_PER_FINALIZE_BATCH = 16
 DEFAULT_GAS_LIMIT = 30_000_000
 

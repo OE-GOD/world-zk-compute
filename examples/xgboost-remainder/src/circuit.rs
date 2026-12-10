@@ -222,6 +222,18 @@ pub fn build_and_prove(
     features: &[f64],
     predicted_class: u32,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    build_and_prove_with_self_verify(model, features, predicted_class, true)
+}
+
+/// [`build_and_prove`], with the check that verifies the new proof before
+/// returning it made optional. `self_verify = false` skips that check (about
+/// half the time of a proof); a prover bug then shows up only at the verifier.
+pub fn build_and_prove_with_self_verify(
+    model: &XgboostModel,
+    features: &[f64],
+    predicted_class: u32,
+    self_verify: bool,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     model::validate_model(model).map_err(anyhow::Error::msg)?;
     model::check_feature_count(model, features).map_err(anyhow::Error::msg)?;
 
@@ -285,27 +297,31 @@ pub fn build_and_prove(
         &mut prover_transcript
     );
 
-    // === Verify the proof in Rust first ===
-    println!("  Verifying proof in Rust...");
-    let hyrax_verifiable = verifier_circuit
-        .gen_hyrax_verifiable_circuit()
-        .expect("Failed to generate Hyrax-verifiable circuit");
+    // === Verify the proof in Rust first (unless the caller opted out) ===
+    if self_verify {
+        println!("  Verifying proof in Rust...");
+        let hyrax_verifiable = verifier_circuit
+            .gen_hyrax_verifiable_circuit()
+            .expect("Failed to generate Hyrax-verifiable circuit");
 
-    let verifier_pedersen_committer =
-        PedersenCommitter::new(512, "xgboost-remainder Pedersen committer", None);
-    let mut verifier_transcript: ECTranscript<Bn256Point, PoseidonSponge<Fq>> =
-        ECTranscript::new("xgboost-remainder verifier transcript");
+        let verifier_pedersen_committer =
+            PedersenCommitter::new(512, "xgboost-remainder Pedersen committer", None);
+        let mut verifier_transcript: ECTranscript<Bn256Point, PoseidonSponge<Fq>> =
+            ECTranscript::new("xgboost-remainder verifier transcript");
 
-    perform_function_under_verifier_config!(
-        verify_hyrax_proof,
-        &hyrax_verifier_config,
-        &proof,
-        &hyrax_verifiable,
-        &verifier_pedersen_committer,
-        &mut verifier_transcript,
-        &proof_config
-    );
-    println!("  Proof verified successfully in Rust!");
+        perform_function_under_verifier_config!(
+            verify_hyrax_proof,
+            &hyrax_verifier_config,
+            &proof,
+            &hyrax_verifiable,
+            &verifier_pedersen_committer,
+            &mut verifier_transcript,
+            &proof_config
+        );
+        println!("  Proof verified successfully in Rust!");
+    } else {
+        println!("  Skipping the self-verification of the proof");
+    }
 
     // === Serialize proof for on-chain verification ===
     // Model description hash (SHA-256 over model fields; not the circuit
@@ -342,8 +358,19 @@ pub fn build_and_prove_bundle(
     features: &[f64],
     predicted_class: u32,
 ) -> Result<ProofBundleData> {
+    build_and_prove_bundle_with_self_verify(model, features, predicted_class, true)
+}
+
+/// [`build_and_prove_bundle`] with the self-verification optional; see
+/// [`build_and_prove_with_self_verify`].
+pub fn build_and_prove_bundle_with_self_verify(
+    model: &XgboostModel,
+    features: &[f64],
+    predicted_class: u32,
+    self_verify: bool,
+) -> Result<ProofBundleData> {
     let (proof_bytes, circuit_hash, public_inputs) =
-        build_and_prove(model, features, predicted_class)?;
+        build_and_prove_with_self_verify(model, features, predicted_class, self_verify)?;
 
     let pedersen_committer =
         PedersenCommitter::new(512, "xgboost-remainder Pedersen committer", None);
@@ -383,6 +410,10 @@ pub struct CachedProver {
     pub max_depth: usize,
     /// Cached circuit description bytes (for ProofBundle serialization).
     pub circuit_desc: Vec<u8>,
+    /// Verify each proof before returning it (default true). Turning it off
+    /// saves about half the time of a proof; a prover bug then shows up only
+    /// at the verifier.
+    pub self_verify: bool,
 }
 
 impl CachedProver {
@@ -462,10 +493,12 @@ impl CachedProver {
             pedersen_committer,
             max_depth,
             circuit_desc,
+            self_verify: true,
         })
     }
 
-    /// Generate and verify a proof for the given features.
+    /// Generate a proof for the given features, and verify it unless
+    /// [`CachedProver::self_verify`] is false.
     ///
     /// Reuses the cached circuit and generators — only witness-dependent
     /// computation is done per call.
@@ -483,7 +516,6 @@ impl CachedProver {
 
         // Clone the cached base circuit for this request
         let mut prover_circuit = self.base_circuit.clone();
-        let verifier_circuit = self.base_circuit.clone();
 
         // Set witness-specific inputs
         prover_circuit.set_input("path_bits", inputs.flat_path_bits.into());
@@ -515,22 +547,26 @@ impl CachedProver {
 
         // Verify the proof (reuse cached Pedersen generators — same deterministic
         // points as the prover, avoids expensive re-derivation on every request)
-        let hyrax_verifiable = verifier_circuit
-            .gen_hyrax_verifiable_circuit()
-            .expect("Failed to generate Hyrax-verifiable circuit");
+        if self.self_verify {
+            let hyrax_verifiable = self
+                .base_circuit
+                .clone()
+                .gen_hyrax_verifiable_circuit()
+                .expect("Failed to generate Hyrax-verifiable circuit");
 
-        let mut verifier_transcript: ECTranscript<Bn256Point, PoseidonSponge<Fq>> =
-            ECTranscript::new("xgboost-remainder verifier transcript");
+            let mut verifier_transcript: ECTranscript<Bn256Point, PoseidonSponge<Fq>> =
+                ECTranscript::new("xgboost-remainder verifier transcript");
 
-        perform_function_under_verifier_config!(
-            verify_hyrax_proof,
-            &self.verifier_config,
-            &proof,
-            &hyrax_verifiable,
-            &self.pedersen_committer,
-            &mut verifier_transcript,
-            &proof_config
-        );
+            perform_function_under_verifier_config!(
+                verify_hyrax_proof,
+                &self.verifier_config,
+                &proof,
+                &hyrax_verifiable,
+                &self.pedersen_committer,
+                &mut verifier_transcript,
+                &proof_config
+            );
+        }
 
         // ABI-encode the proof
         let proof_bytes = crate::abi_encode::encode_hyrax_proof(&proof, &self.circuit_hash)?;
@@ -1020,6 +1056,28 @@ mod tests {
         assert_eq!(model::next_log2(4), 2);
         assert_eq!(model::next_log2(5), 3);
         assert_eq!(model::next_log2(8), 3);
+    }
+
+    /// Skipping the self-verification still returns a proof for the same circuit
+    /// and public inputs, and a CachedProver verifies unless told not to.
+    #[test]
+    fn test_prove_without_self_verify() {
+        let model = model::sample_model();
+        let features = vec![0.6, 0.2, 0.8, 0.5, 0.3];
+        let predicted = model::predict(&model, &features);
+        let (proof_a, hash_a, public_a) = build_and_prove(&model, &features, predicted).unwrap();
+        let (proof_b, hash_b, public_b) =
+            build_and_prove_with_self_verify(&model, &features, predicted, false).unwrap();
+        assert_eq!(hash_a, hash_b);
+        assert_eq!(public_a, public_b);
+        assert_eq!(proof_a.len(), proof_b.len());
+
+        let mut prover = CachedProver::new(model.clone()).unwrap();
+        assert!(prover.self_verify);
+        prover.self_verify = false;
+        let (proof_c, hash_c, public_c) = prover.prove(&features, predicted).unwrap();
+        assert_eq!((hash_c, public_c), (hash_a, public_a));
+        assert_eq!(proof_c.len(), proof_a.len());
     }
 
     /// Test that the tree inference circuit builds without panicking.

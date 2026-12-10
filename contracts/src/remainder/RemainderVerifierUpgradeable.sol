@@ -30,6 +30,9 @@ import {RemainderVerifier} from "./RemainderVerifier.sol";
 ///      `upgradeTo()` / `upgradeToAndCall()`. The `_authorizeUpgrade()` hook validates
 ///      implementation code exists. This is a deliberate design: the timelock provides
 ///      time-delayed, multi-sig compatible upgrade governance.
+// The constructor sets _initialized to its maximum, so the implementation cannot be
+// initialized (test_upgradeableImplementationCannotBeInitializedDirectly); Slither does not see this.
+// slither-disable-next-line unprotected-upgrade
 contract RemainderVerifierUpgradeable is RemainderVerifier {
     // ========================================================================
     // CONSTANTS

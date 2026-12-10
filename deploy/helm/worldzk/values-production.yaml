@@ -30,7 +30,8 @@ global:
   # -- Internal enclave service URL (keep default unless using external enclave)
   enclaveUrl: "http://worldzk-enclave:8080"
 
-  # -- Block polling interval in seconds (12s matches Ethereum block time)
+  # -- Indexer block polling interval in seconds (12s matches Ethereum block
+  # time); the operator does not read it and polls every 5 s
   pollIntervalSecs: "12"
 
 # =============================================================================
@@ -48,8 +49,6 @@ operator:
   port: 8080
   env:
     RUST_LOG_FORMAT: "json"
-    # -- Enable automatic dispute submission
-    OPERATOR_AUTO_DISPUTE: "true"
     # -- Maximum proof retry attempts before alerting
     MAX_PROOF_RETRIES: "5"
   resources:
@@ -296,6 +295,11 @@ secrets:
   operatorPrivateKey: ""
   enclavePrivateKey: ""
   teeVerifierAddress: ""
+  # -- indexer.postgres.enabled is true here, so the secret must hold DATABASE_URL.
+  # With secrets.create: false, add that key to the externally managed secret;
+  # databaseUrl is only used when the chart creates the secret.
+  # The URL should end in ?sslmode=require (or verify-full) so it cannot fall back to plaintext.
+  databaseUrl: ""
 
 # =============================================================================
 # Service Account
@@ -378,10 +382,10 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-podAnnotations:
-  # -- Enable Prometheus scraping
-  prometheus.io/scrape: "true"
-  prometheus.io/port: "9090"
+# -- Applied to every pod. Prometheus scrape annotations are not set here:
+# the operator and prover templates annotate their own pods with their own
+# port and /metrics.
+podAnnotations: {}
 
 # -- Use dedicated node pools for production workloads
 nodeSelector: {}

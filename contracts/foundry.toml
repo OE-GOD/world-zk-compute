@@ -10,7 +10,12 @@ remappings = [
     "risc0-ethereum/=lib/risc0-ethereum/contracts/src/",
     "@openzeppelin/contracts/=lib/risc0-ethereum/lib/openzeppelin-contracts/contracts/"
 ]
-fs_permissions = [{ access = "read", path = "test/fixtures" }]
+# The second entry is the EC Groth16 proof that scripts/stylus-groth16-hybrid-e2e.sh writes and
+# passes to script/StylusHybridE2E.s.sol; that one file only, not the rest of target/
+fs_permissions = [
+    { access = "read", path = "test/fixtures" },
+    { access = "read", path = "../target/ec_groth16_proof.json" },
+]
 
 [invariant]
 runs = 512

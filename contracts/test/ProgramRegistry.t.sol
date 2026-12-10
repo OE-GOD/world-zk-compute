@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "../src/ProgramRegistry.sol";
+import {IProgramRegistry} from "../src/IProgramRegistry.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 
@@ -25,6 +26,19 @@ contract ProgramRegistryTest is Test {
     // REGISTRATION TESTS
     // ========================================================================
 
+    /// @notice ProgramRegistry implements IProgramRegistry (this does not compile otherwise)
+    function testImplementsIProgramRegistry() public {
+        IProgramRegistry ireg = registry;
+        vm.prank(owner);
+        ireg.registerProgram(imageId, name, programUrl, bytes32(0));
+
+        IProgramRegistry.Program memory program = ireg.getProgram(imageId);
+        assertEq(program.imageId, imageId);
+        assertEq(program.owner, owner);
+        assertTrue(ireg.isProgramActive(imageId));
+        assertEq(ireg.getProgramCount(), 1);
+    }
+
     function testRegisterProgram() public {
         vm.prank(owner);
         registry.registerProgram(imageId, name, programUrl, bytes32(0));
@@ -39,7 +53,7 @@ contract ProgramRegistryTest is Test {
     }
 
     function testRegisterProgramInvalidImageId() public {
-        vm.expectRevert(ProgramRegistry.InvalidImageId.selector);
+        vm.expectRevert(IProgramRegistry.InvalidImageId.selector);
         registry.registerProgram(bytes32(0), name, programUrl, bytes32(0));
     }
 
@@ -48,7 +62,7 @@ contract ProgramRegistryTest is Test {
         registry.registerProgram(imageId, name, programUrl, bytes32(0));
 
         vm.prank(other);
-        vm.expectRevert(ProgramRegistry.ProgramAlreadyRegistered.selector);
+        vm.expectRevert(IProgramRegistry.ProgramAlreadyRegistered.selector);
         registry.registerProgram(imageId, "Another Program", programUrl, bytes32(0));
     }
 
@@ -98,13 +112,13 @@ contract ProgramRegistryTest is Test {
         registry.registerProgram(imageId, name, programUrl, bytes32(0));
 
         vm.prank(other);
-        vm.expectRevert(ProgramRegistry.NotProgramOwner.selector);
+        vm.expectRevert(IProgramRegistry.NotProgramOwner.selector);
         registry.updateProgramUrl(imageId, "https://malicious.com");
     }
 
     function testUpdateProgramUrlNotFound() public {
         vm.prank(owner);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.updateProgramUrl(imageId, "https://example.com");
     }
 
@@ -150,7 +164,7 @@ contract ProgramRegistryTest is Test {
 
     function testDeactivateProgramNotFound() public {
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.deactivateProgram(imageId);
     }
 
@@ -161,7 +175,7 @@ contract ProgramRegistryTest is Test {
         vm.startPrank(admin);
         registry.deactivateProgram(imageId);
 
-        vm.expectRevert(ProgramRegistry.ProgramAlreadyInactive.selector);
+        vm.expectRevert(IProgramRegistry.ProgramAlreadyInactive.selector);
         registry.deactivateProgram(imageId);
         vm.stopPrank();
     }
@@ -171,7 +185,7 @@ contract ProgramRegistryTest is Test {
         registry.registerProgram(imageId, name, programUrl, bytes32(0));
 
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramAlreadyActive.selector);
+        vm.expectRevert(IProgramRegistry.ProgramAlreadyActive.selector);
         registry.reactivateProgram(imageId);
     }
 
@@ -250,7 +264,7 @@ contract ProgramRegistryTest is Test {
 
     function testVerifyProgramNotFound() public {
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.verifyProgram(imageId);
     }
 
@@ -261,7 +275,7 @@ contract ProgramRegistryTest is Test {
         vm.startPrank(admin);
         registry.verifyProgram(imageId);
 
-        vm.expectRevert(ProgramRegistry.ProgramAlreadyVerified.selector);
+        vm.expectRevert(IProgramRegistry.ProgramAlreadyVerified.selector);
         registry.verifyProgram(imageId);
         vm.stopPrank();
     }
@@ -306,7 +320,7 @@ contract ProgramRegistryTest is Test {
 
     function testUnverifyProgramNotFound() public {
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.unverifyProgram(imageId);
     }
 
@@ -315,7 +329,7 @@ contract ProgramRegistryTest is Test {
         registry.registerProgram(imageId, name, programUrl, bytes32(0));
 
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramNotVerified.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotVerified.selector);
         registry.unverifyProgram(imageId);
     }
 
@@ -579,7 +593,7 @@ contract ProgramRegistryTest is Test {
     }
 
     function testGetProgramNotFound() public {
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.getProgram(imageId);
     }
 
@@ -632,7 +646,7 @@ contract ProgramRegistryTest is Test {
         DummyVerifier dummyVerifier = new DummyVerifier();
 
         vm.prank(other);
-        vm.expectRevert(ProgramRegistry.NotProgramOwner.selector);
+        vm.expectRevert(IProgramRegistry.NotProgramOwner.selector);
         registry.updateVerifier(imageId, address(dummyVerifier));
     }
 
@@ -640,7 +654,7 @@ contract ProgramRegistryTest is Test {
         DummyVerifier dummyVerifier = new DummyVerifier();
 
         vm.prank(owner);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.updateVerifier(imageId, address(dummyVerifier));
     }
 
@@ -826,7 +840,7 @@ contract ProgramRegistryTest is Test {
 
     function testAdminForceUpdateUrlNotFound() public {
         vm.prank(admin);
-        vm.expectRevert(ProgramRegistry.ProgramNotFound.selector);
+        vm.expectRevert(IProgramRegistry.ProgramNotFound.selector);
         registry.adminForceUpdateUrl(imageId, "https://example.com");
     }
 

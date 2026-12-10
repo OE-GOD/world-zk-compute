@@ -44,15 +44,14 @@ rule-engine/
                                          evaluate rules against records
                                          compute aggregations
                                   <────  env::commit(RuleEngineOutput)
- 3. Read journal
- 4. Optionally generate STARK/Groth16 proof
+ 3. Read journal (execute only, no proof)
 ```
 
 The host serializes `RuleEngineInput` (records, rules, aggregations) into
 the executor environment. The guest deserializes it using a manual wire-format
 reader (no serde dependency -- lower cycle count), evaluates the rules,
 and commits `RuleEngineOutput` to the journal. The host then reads the
-journal and can optionally generate a proof.
+journal; it does not generate a proof.
 
 ## Prerequisites
 

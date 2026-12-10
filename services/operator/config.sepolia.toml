@@ -50,9 +50,8 @@ prover_stake = "1000000000000000"
 # Env var: TEE_VERIFIER_ADDRESS
 tee_verifier_address = "0xYOUR_TEE_VERIFIER_ADDRESS"
 
-# Additional TEEMLVerifier contracts to watch (multi-contract support).
-# The operator monitors events from all listed contracts simultaneously.
-# When set, this takes precedence over tee_verifier_address for event watching.
+# Additional TEEMLVerifier contract addresses. Currently unused: watch
+# follows tee_verifier_address only. Each entry must be a valid address.
 # Env var: CONTRACT_ADDRESSES (comma-separated)
 contracts = [
     # "0xYOUR_FIRST_TEE_VERIFIER",
@@ -80,8 +79,8 @@ nitro_verification = false
 # Env var: EXPECTED_PCR0
 # expected_pcr0 = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
-# How long to cache attestation verification results (in seconds).
-# Avoids re-verifying the same attestation document on every request.
+# Attestation cache TTL in seconds. Currently unused: submit verifies
+# attestation at most once per process.
 # Env var: ATTESTATION_CACHE_TTL
 attestation_cache_ttl = 300
 
@@ -160,7 +159,8 @@ state_file = "./operator-state-sepolia.json"
 # Model Registry
 # -----------------------------------------------------------------------------
 # Each [[models]] entry defines a model the operator can run inference on.
-# The operator validates model_hash on startup if provided.
+# model_hash is checked only by Config::validate_models, which startup
+# does not call.
 # IMPORTANT: [[models]] entries must come last in the file because TOML
 # treats all subsequent key-value pairs as part of the array table.
 
@@ -168,7 +168,7 @@ state_file = "./operator-state-sepolia.json"
 name = "default"
 path = "./model.json"
 model_format = "xgboost"
-# Keccak256 hash of the model file (hex). Validated on startup for integrity.
+# Keccak256 hash of the model file (hex). Not checked at startup.
 # Compute with: cast keccak $(cat model.json | xxd -p -c0)
 # model_hash = "0x..."
 

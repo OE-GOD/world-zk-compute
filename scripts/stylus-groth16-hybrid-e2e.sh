@@ -252,6 +252,7 @@ echo ""
 # =============================================================================
 
 EC_WITNESS_FILE="$PROJECT_ROOT/target/ec_witness.json"
+# contracts/foundry.toml lets forge scripts read this one file (fs_permissions); change both together
 EC_GROTH16_PROOF_FILE="$PROJECT_ROOT/target/ec_groth16_proof.json"
 
 if [ "$SKIP_GROTH16_GEN" = false ]; then
@@ -321,10 +322,14 @@ echo "[Phase 4] Deploying Solidity contracts for hybrid verification..."
 
 cd "$CONTRACTS_DIR"
 
-# Deploy the hybrid E2E Forge script
+# Deploy the hybrid E2E Forge script. A missing proof file is passed as empty:
+# vm.isFile reverts on a path fs_permissions allows but that does not exist,
+# and the script reports an empty path as "hybrid path skipped".
+PROOF_FILE_ARG=""
+[ -f "$EC_GROTH16_PROOF_FILE" ] && PROOF_FILE_ARG="$EC_GROTH16_PROOF_FILE"
 FORGE_OUTPUT=$(DEPLOYER_KEY="$DEV_PRIVATE_KEY" \
     STYLUS_VERIFIER="$CONTRACT_ADDRESS" \
-    EC_GROTH16_PROOF_FILE="$EC_GROTH16_PROOF_FILE" \
+    EC_GROTH16_PROOF_FILE="$PROOF_FILE_ARG" \
     forge script script/StylusHybridE2E.s.sol:StylusHybridE2E \
         --rpc-url "$RPC_URL" \
         --broadcast \
@@ -385,7 +390,7 @@ fi
 
 echo ""
 echo "  --- Reference ---"
-echo "  Solidity (direct):  ~198M gas in 1 tx, or ~336M gas in 16 batch txs"
+echo "  Solidity (direct):  ~198M gas in 1 tx, or ~336M gas over 16 batch txs with the earlier 8-layer batches"
 echo "  Stylus (full):      ~207M gas (not measured in this repo; 1 transaction, over 30M)"
 echo "  Hybrid:             1 transaction; its gas is shown above when the hybrid step ran"
 echo "    - Groth16:        ~230K (estimate, not measured; grows with the public-input count)"

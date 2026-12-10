@@ -502,9 +502,7 @@ contract RiscZeroVerifierRouterTest is Test {
 
         bytes memory seal = abi.encodePacked(SELECTOR_A, hex"deadbeef");
 
-        // The logic: info.verifier != 0 so verifier = info.verifier (not default).
-        // Then !info.active && verifier != defaultVerifier -> revert VerifierNotActive.
-        // Inactive verifiers do NOT fall back to default.
+        // A registered but removed selector is refused; it does NOT fall back to default.
         vm.expectRevert(RiscZeroVerifierRouter.VerifierNotActive.selector);
         router.verify(seal, TEST_IMAGE_ID, TEST_JOURNAL_DIGEST);
     }
@@ -563,7 +561,43 @@ contract RiscZeroVerifierRouterTest is Test {
         router.verifyIntegrity(RiscZeroReceipt({seal: seal, claimDigest: bytes32(uint256(42))}));
     }
 
+    /// @notice A removed selector whose verifier is also the default must be refused
+    function test_verify_removedSelectorSameAsDefaultReverts() public {
+        PassthroughVerifier pt = new PassthroughVerifier();
+        router.setDefaultVerifier(address(pt));
+        router.addVerifier(SELECTOR_A, address(pt), "Same as default");
+        router.removeVerifier(SELECTOR_A);
+
+        bytes memory seal = abi.encodePacked(SELECTOR_A, hex"deadbeef");
+
+        vm.expectRevert(RiscZeroVerifierRouter.VerifierNotActive.selector);
+        router.verify(seal, TEST_IMAGE_ID, TEST_JOURNAL_DIGEST);
+    }
+
+    /// @notice Same for verifyIntegrity
+    function test_verifyIntegrity_removedSelectorSameAsDefaultReverts() public {
+        PassthroughVerifier pt = new PassthroughVerifier();
+        router.setDefaultVerifier(address(pt));
+        router.addVerifier(SELECTOR_A, address(pt), "Same as default");
+        router.removeVerifier(SELECTOR_A);
+
+        bytes memory seal = abi.encodePacked(SELECTOR_A, hex"deadbeef");
+
+        vm.expectRevert(RiscZeroVerifierRouter.VerifierNotActive.selector);
+        router.verifyIntegrity(RiscZeroReceipt({seal: seal, claimDigest: bytes32(uint256(42))}));
+    }
+
     // --- hasVerifier ---
+
+    /// @notice hasVerifier mirrors verify, so a removed selector has none even with a default
+    function test_hasVerifier_falseForRemovedSelectorWithDefault() public {
+        router.setDefaultVerifier(address(verifierB));
+        router.addVerifier(SELECTOR_A, address(verifierA), "Test");
+        router.removeVerifier(SELECTOR_A);
+        assertFalse(router.hasVerifier(SELECTOR_A));
+        // an unregistered selector still routes to the default
+        assertTrue(router.hasVerifier(SELECTOR_B));
+    }
 
     function test_hasVerifier_trueForActive() public {
         router.addVerifier(SELECTOR_A, address(verifierA), "Test");

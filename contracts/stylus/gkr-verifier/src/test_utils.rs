@@ -77,3 +77,40 @@ pub fn encode_circuit_desc_from_json(desc: &serde_json::Value) -> Vec<u8> {
 
     buf
 }
+
+#[cfg(test)]
+std::thread_local! {
+    /// Set while a test thread runs a closure whose panic is expected.
+    static EXPECTING_PANIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The panic message of `f`, or None when it returns (unit tests only).
+///
+/// The panic hook is replaced once, for the whole test binary, by one that stays
+/// silent only on a thread inside this function and passes every other panic to
+/// the previous hook, so tests running in parallel keep their panic output.
+#[cfg(test)]
+pub(crate) fn panic_message<R>(f: impl FnOnce() -> R) -> Option<String> {
+    static QUIET_HOOK: std::sync::Once = std::sync::Once::new();
+    QUIET_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !EXPECTING_PANIC.with(core::cell::Cell::get) {
+                previous(info);
+            }
+        }));
+    });
+    EXPECTING_PANIC.with(|e| e.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    EXPECTING_PANIC.with(|e| e.set(false));
+    match result {
+        Ok(_) => None,
+        Err(payload) => Some(
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default(),
+        ),
+    }
+}

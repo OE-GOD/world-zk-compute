@@ -618,6 +618,10 @@
         "teeVerifierAddress": {
           "type": "string",
           "description": "TEE verifier contract address (can also be set via global.contractAddress)"
+        },
+        "databaseUrl": {
+          "type": "string",
+          "description": "Postgres connection URL for the indexer, stored in the Secret as DATABASE_URL (read when indexer.postgres.enabled)"
         }
       }
     },

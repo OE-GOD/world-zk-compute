@@ -406,7 +406,7 @@ cast call $CONTRACT "functionName(args)" $ARGS --rpc-url $RPC --from $SENDER
 | Time manipulation | `anvil_increaseTime` available | Not available; must wait real time |
 | Accounts | Pre-funded with 10,000 ETH | Must fund manually |
 | Chain ID | 31337 | Network-specific (1, 11155111, etc.) |
-| DAG verification | Works in single tx with `--gas-limit 500000000` | Requires multi-tx batch verification (15 txs, plus an optional cleanup tx) |
+| DAG verification | Works in single tx with `--gas-limit 500000000` | Requires multi-tx batch verification (19 txs, plus an optional cleanup tx) |
 
 ### Insufficient Funds
 

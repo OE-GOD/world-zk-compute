@@ -205,6 +205,17 @@ fn validate_query_params(filter: &ResultFilter) -> Result<(), (StatusCode, Json<
                 "after_id must be a hex string starting with 0x, got '{after_id}'"
             ));
         }
+        // The keyset cursor follows the default order only (block_number
+        // DESC, id ASC); with any other order it would repeat or skip rows.
+        let default_sort = matches!(filter.sort_by.as_deref(), None | Some("block_number"))
+            && matches!(filter.sort_order.as_deref(), None | Some("desc"));
+        if !default_sort {
+            violations.push(
+                "after_id only works with the default sort (sort_by=block_number, sort_order=desc); \
+                 use offset with other sorts"
+                    .to_string(),
+            );
+        }
     }
 
     if violations.is_empty() {
@@ -342,6 +353,24 @@ pub(crate) async fn handle_list_results(
         )
     };
 
+    // An unknown cursor would give an empty page that looks like the end
+    // of the list.
+    if let Some(ref after_id) = filter.after_id {
+        if state
+            .storage
+            .get_result(after_id)
+            .map_err(map_storage_err)?
+            .is_none()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("after_id '{after_id}' does not match any result"),
+                }),
+            ));
+        }
+    }
+
     // Get the total count of matching results (ignoring limit/offset/after_id).
     let total = state
         .storage
@@ -432,7 +461,15 @@ pub(crate) async fn handle_health(State(state): State<AppState>) -> impl IntoRes
             "degraded".to_string()
         },
         last_indexed_block: state.storage.get_last_indexed_block(),
-        total_results: state.storage.get_total_results(),
+        // Not counted when the storage reports itself unhealthy (the count
+        // would fail anyway). PgStorage always reports healthy, so with
+        // Postgres down this count still waits for the pool's acquire
+        // timeout.
+        total_results: if healthy {
+            state.storage.get_total_results()
+        } else {
+            0
+        },
     };
     if healthy {
         (StatusCode::OK, Json(body))
@@ -1576,8 +1613,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_after_id_valid_hex_accepted() {
+        let s = test_storage();
+        s.insert_result("0xabc123", "0xm", "0xi", "0xa", 1).unwrap();
         let app = build_app_with_key(
-            test_storage(),
+            s,
             test_broadcaster(),
             test_rate_limit_config(),
             TrustedProxyConfig::default(),
@@ -1589,14 +1628,66 @@ mod tests {
             .body(Body::empty())
             .unwrap();
 
-        // Should not get a 400 for format -- may get 200 with empty results
-        // since 0xabc123 doesn't exist, but the validation should pass.
         let resp = app.oneshot(req).await.unwrap();
-        assert_ne!(
+        assert_eq!(
             resp.status(),
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             "valid hex after_id should not be rejected by validation"
         );
+    }
+
+    #[tokio::test]
+    async fn test_after_id_unknown_returns_400() {
+        // A cursor that names no result is an error, not an empty
+        // last page.
+        let app = build_app_with_key(
+            test_storage(),
+            test_broadcaster(),
+            test_rate_limit_config(),
+            TrustedProxyConfig::default(),
+            None,
+        );
+        let (status, _headers, body) =
+            get_with_headers(app, "/api/v1/results?after_id=0xabc123").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+        assert!(
+            err.error.contains("does not match any result"),
+            "got: {}",
+            err.error
+        );
+    }
+
+    #[tokio::test]
+    async fn test_after_id_with_non_default_sort_returns_400() {
+        // The keyset cursor assumes block_number DESC, so after_id
+        // with another sort is refused; the default sort spelled out is fine.
+        let s = test_storage();
+        s.insert_result("0x01", "0xm", "0xi", "0xa", 1).unwrap();
+        let app = build_app_with_key(
+            s,
+            test_broadcaster(),
+            test_rate_limit_config(),
+            TrustedProxyConfig::default(),
+            None,
+        );
+        for q in [
+            "after_id=0x01&sort_order=asc",
+            "after_id=0x01&sort_by=status",
+            "after_id=0x01&sort_by=submitted_at&sort_order=desc",
+        ] {
+            let (status, _h, body) =
+                get_with_headers(app.clone(), &format!("/api/v1/results?{q}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+            let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert!(err.error.contains("default sort"), "{q}: {}", err.error);
+        }
+        let (status, _h, _b) = get_with_headers(
+            app,
+            "/api/v1/results?after_id=0x01&sort_by=block_number&sort_order=desc",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -3428,5 +3519,189 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // -- Property tests --
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        /// Rows as (block_number, submitter index, status index); the id of
+        /// row i is 0x{i:04x}.
+        fn rows() -> impl Strategy<Value = Vec<(u64, usize, usize)>> {
+            prop::collection::vec((1u64..5, 0usize..3, 0usize..3), 1..14)
+        }
+
+        const SUBMITTERS: [&str; 3] = ["0xaa", "0xbb", "0xcc"];
+        const STATUSES: [&str; 3] = ["submitted", "challenged", "finalized"];
+
+        fn storage_with(rows: &[(u64, usize, usize)]) -> Arc<dyn Storage> {
+            let s = test_storage();
+            for (i, (block, submitter, status)) in rows.iter().enumerate() {
+                let id = format!("0x{i:04x}");
+                s.insert_result(&id, "0xm", "0xi", SUBMITTERS[*submitter], *block)
+                    .unwrap();
+                if *status > 0 {
+                    s.update_result_status(&id, STATUSES[*status], None)
+                        .unwrap();
+                }
+            }
+            s
+        }
+
+        fn app_for(storage: Arc<dyn Storage>) -> axum::Router {
+            build_app_with_key(
+                storage,
+                test_broadcaster(),
+                test_rate_limit_config(),
+                TrustedProxyConfig::default(),
+                None,
+            )
+        }
+
+        async fn page(app: &axum::Router, uri: &str) -> (StatusCode, Vec<String>, bool) {
+            let (status, _h, body) = get_with_headers(app.clone(), uri).await;
+            if status != StatusCode::OK {
+                return (status, Vec::new(), false);
+            }
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let ids = json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect();
+            (status, ids, json["has_more"].as_bool().unwrap())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(192))]
+
+            /// The documented contract of after_id paging, checked against a
+            /// model built from the rows themselves:
+            /// - with the default sort (sort_by absent or block_number,
+            ///   sort_order absent or desc) the listing is block_number
+            ///   descending, ties by id ascending; a page with after_id = X
+            ///   holds exactly the next `limit` rows after X in that order
+            ///   (for every X stored), and walking page by page visits every
+            ///   row once in that order;
+            /// - with any other sort, after_id is refused with 400 and a
+            ///   reason that names the default sort.
+            /// Sorts are drawn so that the default one is about half the
+            /// cases.
+            #[test]
+            fn prop_after_id_paging_follows_the_default_order_or_is_refused(
+                rows in rows(),
+                (sort_by, sort_order) in prop_oneof![
+                    1 => prop::sample::select(vec![
+                        (None, None),
+                        (Some("block_number"), None),
+                        (None, Some("desc")),
+                        (Some("block_number"), Some("desc")),
+                    ]),
+                    1 => (
+                        prop::sample::select(vec![None, Some("block_number"), Some("submitted_at"), Some("status"), Some("submitter")]),
+                        prop::sample::select(vec![None, Some("asc"), Some("desc")]),
+                    ),
+                ],
+                limit in 1u32..5,
+                cursor_at in any::<prop::sample::Index>(),
+            ) {
+                // Written out, not derived from the handler's check.
+                const DEFAULT_SORTS: [(Option<&str>, Option<&str>); 4] = [
+                    (None, None),
+                    (Some("block_number"), None),
+                    (None, Some("desc")),
+                    (Some("block_number"), Some("desc")),
+                ];
+                let allowed = DEFAULT_SORTS.contains(&(sort_by, sort_order));
+
+                // The default order: block_number descending, then id ascending.
+                let mut order: Vec<(u64, String)> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (block, _, _))| (*block, format!("0x{i:04x}")))
+                    .collect();
+                order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let order: Vec<String> = order.into_iter().map(|(_, id)| id).collect();
+                let after = |pos: usize| -> Vec<String> {
+                    order.iter().skip(pos + 1).take(limit as usize).cloned().collect()
+                };
+
+                let app = app_for(storage_with(&rows));
+                let mut sort = String::new();
+                if let Some(by) = sort_by {
+                    sort.push_str(&format!("&sort_by={by}"));
+                }
+                if let Some(order) = sort_order {
+                    sort.push_str(&format!("&sort_order={order}"));
+                }
+                let base = format!("/api/v1/results?limit={limit}{sort}");
+                let cursor_pos = cursor_at.index(order.len());
+                let cursor_uri = format!("{base}&after_id={}", order[cursor_pos]);
+
+                if !allowed {
+                    let (status, _h, body) =
+                        runtime().block_on(get_with_headers(app.clone(), &cursor_uri));
+                    prop_assert_eq!(status, StatusCode::BAD_REQUEST, "{}", cursor_uri);
+                    let err: ErrorResponse = serde_json::from_slice(&body).unwrap();
+                    prop_assert!(
+                        err.error.contains("after_id only works with the default sort"),
+                        "{}: {}", cursor_uri, err.error
+                    );
+                    return Ok(());
+                }
+
+                // One page after a cursor anywhere in the listing.
+                let (status, ids, _) = runtime().block_on(page(&app, &cursor_uri));
+                prop_assert_eq!(status, StatusCode::OK, "{}", cursor_uri);
+                prop_assert_eq!(ids, after(cursor_pos), "{}", cursor_uri);
+
+                // A walk from the first page to the end.
+                let walked = runtime().block_on(async {
+                    let mut walked: Vec<String> = Vec::new();
+                    let mut cursor: Option<String> = None;
+                    for _ in 0..rows.len() + 2 {
+                        let mut uri = base.clone();
+                        if let Some(c) = &cursor {
+                            uri.push_str(&format!("&after_id={c}"));
+                        }
+                        let (status, ids, has_more) = page(&app, &uri).await;
+                        assert_eq!(status, StatusCode::OK, "{uri}");
+                        walked.extend(ids.iter().cloned());
+                        match ids.last() {
+                            Some(last) if has_more => cursor = Some(last.clone()),
+                            _ => break,
+                        }
+                    }
+                    walked
+                });
+                prop_assert_eq!(&walked, &order, "sort{}", sort);
+            }
+
+            /// An after_id that names no stored result is refused, not
+            /// answered with an empty page that looks like the end.
+            #[test]
+            fn prop_unknown_after_id_is_refused(
+                rows in rows(),
+                cursor in "0x[0-9a-f]{5,16}",
+            ) {
+                // Stored ids have four hex digits, so the cursor names none.
+                let app = app_for(storage_with(&rows));
+                let (status, _ids, _more) = runtime().block_on(page(
+                    &app,
+                    &format!("/api/v1/results?after_id={cursor}"),
+                ));
+                prop_assert_eq!(status, StatusCode::BAD_REQUEST);
+            }
+        }
     }
 }

@@ -3,6 +3,8 @@ name = "xgboost-remainder"
 version = "0.1.0"
 edition = "2021"
 description = "XGBoost decision tree inference proved with Remainder (GKR+Hyrax)"
+# The crate has many helper binaries; plain `cargo run` (README, docs) runs the prover CLI.
+default-run = "xgboost-remainder"
 
 [lib]
 name = "xgboost_remainder"
@@ -10,10 +12,10 @@ path = "src/lib.rs"
 
 [dependencies]
 # Remainder proof system (from World's Remainder_CE)
-frontend = { git = "https://github.com/worldcoin/Remainder_CE.git", branch = "main" }
-remainder = { git = "https://github.com/worldcoin/Remainder_CE.git", branch = "main" }
-shared-types = { git = "https://github.com/worldcoin/Remainder_CE.git", branch = "main" }
-hyrax = { git = "https://github.com/worldcoin/Remainder_CE.git", branch = "main" }
+frontend = { git = "https://github.com/worldcoin/Remainder_CE.git", rev = "c7ffef1f7d5f26984e497d4d3360a665b7f56ed6" }
+remainder = { git = "https://github.com/worldcoin/Remainder_CE.git", rev = "c7ffef1f7d5f26984e497d4d3360a665b7f56ed6" }
+shared-types = { git = "https://github.com/worldcoin/Remainder_CE.git", rev = "c7ffef1f7d5f26984e497d4d3360a665b7f56ed6" }
+hyrax = { git = "https://github.com/worldcoin/Remainder_CE.git", rev = "c7ffef1f7d5f26984e497d4d3360a665b7f56ed6" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -100,8 +102,15 @@ path = "src/bin/precompute_proof.rs"
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"] }
 criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.10"
 
 [[bench]]
 name = "prover_bench"
 harness = false
 
+
+# Remainder's shared-types crate, vendored with two speed changes (fixed-base
+# tables for Pedersen commitments, parallel MSM windows). See
+# third_party/remainder-shared-types/VENDORED.md.
+[patch."https://github.com/worldcoin/Remainder_CE.git"]
+shared-types = { path = "third_party/remainder-shared-types" }

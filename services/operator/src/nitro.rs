@@ -1306,4 +1306,44 @@ mod tests {
             "Wrong COSE_Sign1 array length should be rejected"
         );
     }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            /// EXPECTED_PCR0 matches the attested PCR0 whatever the letter case
+            /// of each hex digit and with or without a `0x` prefix; a value that
+            /// differs in one hex digit never matches.
+            #[test]
+            fn prop_pcr0_matches_in_any_letter_case(
+                pcr0 in prop::collection::vec(any::<u8>(), 48),
+                upper in prop::collection::vec(any::<bool>(), 96),
+                prefixed in any::<bool>(),
+                flip in 0usize..96,
+            ) {
+                let mut attestation = parse_attestation(&create_mock_doc()).unwrap();
+                attestation.pcr0 = hex::encode(&pcr0);
+                let spell = |hex: &str| -> String {
+                    let cased: String = hex
+                        .chars()
+                        .zip(&upper)
+                        .map(|(c, up)| if *up { c.to_ascii_uppercase() } else { c })
+                        .collect();
+                    if prefixed { format!("0x{cased}") } else { cased }
+                };
+
+                let expected = spell(&attestation.pcr0);
+                prop_assert!(
+                    validate_pcr0(&attestation, &expected).is_ok(),
+                    "{} did not match {}", expected, attestation.pcr0
+                );
+
+                let mut wrong: Vec<char> = attestation.pcr0.chars().collect();
+                wrong[flip] = if wrong[flip] == '0' { '1' } else { '0' };
+                let wrong: String = wrong.into_iter().collect();
+                prop_assert!(validate_pcr0(&attestation, &spell(&wrong)).is_err());
+            }
+        }
+    }
 }

@@ -11,16 +11,16 @@ interface IProgramRegistry {
 
     /// @notice Program metadata and configuration
     struct Program {
-        bytes32 imageId;
-        address owner;
-        string name;
-        string programUrl;
-        bytes32 inputSchema;
-        uint256 registeredAt;
-        bool active;
-        bool verified;
-        address verifierContract;
-        string proofSystem;
+        bytes32 imageId; // RISC Zero image ID (commitment to program)
+        address owner; // Who deployed this program
+        string name; // Human-readable name
+        string programUrl; // URL to download the ELF binary
+        bytes32 inputSchema; // Hash of expected input schema (optional)
+        uint256 registeredAt; // Block timestamp of registration
+        bool active; // Whether program is active
+        bool verified; // Whether program has been verified by admin
+        address verifierContract; // IProofVerifier address (0x0 = use default risc0)
+        string proofSystem; // "risc0" | "remainder" | "ezkl" (empty = risc0)
     }
 
     // ========================================================================
@@ -116,7 +116,7 @@ interface IProgramRegistry {
 
     /// @notice Update the verifier contract for a program (only program owner)
     /// @param imageId The program ID
-    /// @param verifierContract New IProofVerifier address (0x0 = use default)
+    /// @param verifierContract New IProofVerifier address (must be a deployed contract, not EOA or address(0))
     function updateVerifier(bytes32 imageId, address verifierContract) external;
 
     /// @notice Mark a program as verified (admin trust signal)

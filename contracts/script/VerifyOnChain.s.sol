@@ -29,7 +29,7 @@ import "../src/remainder/GKRDAGVerifier.sol";
 ///       forge script script/VerifyOnChain.s.sol:VerifyOnChain \
 ///         --rpc-url $RPC_URL --broadcast -vvv
 contract VerifyOnChain is Script {
-    uint256 constant LAYERS_PER_BATCH = 8;
+    uint256 constant LAYERS_PER_BATCH = 6;
 
     struct Fixture {
         bytes proofHex;

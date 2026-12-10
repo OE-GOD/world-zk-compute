@@ -204,6 +204,8 @@ abstract contract UUPSUpgradeable {
 
         // Call initialization function if data provided
         if (data.length > 0) {
+            // Reached only through upgradeToAndCall, which is onlyTimelocked (timelock or admin).
+            // slither-disable-next-line controlled-delegatecall
             (bool success, bytes memory returndata) = newImplementation.delegatecall(data);
             if (!success) {
                 if (returndata.length > 0) {
@@ -286,6 +288,9 @@ abstract contract UUPSUpgradeable {
 /// @title UpgradeableExecutionEngine
 /// @notice Upgradeable version of ExecutionEngine
 /// @dev Demonstrates how to make ExecutionEngine upgradeable
+// The constructor sets _initialized to its maximum, so the implementation cannot be
+// initialized (test_implementationCannotBeInitializedDirectly); Slither does not see this.
+// slither-disable-next-line unprotected-upgrade
 contract UpgradeableExecutionEngine is UUPSUpgradeable {
     // ========================================================================
     // CONSTANTS
@@ -424,6 +429,13 @@ contract UpgradeableExecutionEngine is UUPSUpgradeable {
     // ========================================================================
     // INITIALIZATION
     // ========================================================================
+
+    /// @dev Disable initialization on the implementation contract, as TEEMLVerifier and
+    ///      RemainderVerifier do. The proxy calls initialize() via delegatecall, which is
+    ///      unaffected by this constructor.
+    constructor() {
+        _initialized = type(uint8).max;
+    }
 
     /// @notice Initialize the contract (called once via proxy)
     /// @param _registry Program registry address
