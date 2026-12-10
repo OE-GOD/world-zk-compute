@@ -108,3 +108,9 @@ proptest = "1.10"
 name = "prover_bench"
 harness = false
 
+
+# Remainder's shared-types crate, vendored with two speed changes (fixed-base
+# tables for Pedersen commitments, parallel MSM windows). See
+# third_party/remainder-shared-types/VENDORED.md.
+[patch."https://github.com/worldcoin/Remainder_CE.git"]
+shared-types = { path = "third_party/remainder-shared-types" }

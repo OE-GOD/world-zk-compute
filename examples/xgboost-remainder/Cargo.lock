@@ -2793,7 +2793,6 @@ dependencies = [
 [[package]]
 name = "shared-types"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/Remainder_CE.git?rev=c7ffef1f7d5f26984e497d4d3360a665b7f56ed6#c7ffef1f7d5f26984e497d4d3360a665b7f56ed6"
 dependencies = [
  "anyhow",
  "ark-std",
