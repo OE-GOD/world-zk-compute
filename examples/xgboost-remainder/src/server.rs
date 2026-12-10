@@ -123,6 +123,8 @@ pub struct ServerConfig {
     pub enable_cors: bool,
     /// Allowed CORS origins. When `None` and CORS enabled, allows all origins.
     pub cors_origins: Option<Vec<String>>,
+    /// Verify each proof before answering with it. Default: true.
+    pub self_verify: bool,
 }
 
 impl Default for ServerConfig {
@@ -136,6 +138,7 @@ impl Default for ServerConfig {
             request_timeout_secs: 120,
             enable_cors: false,
             cors_origins: None,
+            self_verify: true,
         }
     }
 }
@@ -297,7 +300,11 @@ pub async fn run_server_with_config(
     let num_features = model.num_features;
     let max_depth = model.max_depth;
 
-    let prover = CachedProver::new(model)?;
+    let mut prover = CachedProver::new(model)?;
+    prover.self_verify = config.self_verify;
+    if !prover.self_verify {
+        println!("Self-verification of proofs is off (--skip-self-verify)");
+    }
     let circuit_hash_hex = hex::encode(prover.circuit_hash);
 
     println!(

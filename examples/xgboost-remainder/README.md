@@ -96,11 +96,19 @@ cargo run --release -- --model sample_model.json --serve --port 3000
 
 Proofs that take longer than `--request-timeout` (default 120 s) get a 504.
 A proof cannot be cancelled: it keeps running on the server after the 504
-and its result is dropped. `openapi.yaml` describes `/health`, `/prove` and
-`/prove/batch`; `/prove/bundle` is not in it yet. At most as many proofs run at
+and its result is dropped. `openapi.yaml` describes `/health`, `/prove`,
+`/prove/bundle` and `/prove/batch`. At most as many proofs run at
 once as the server's async runtime has worker threads (one per CPU by default);
 a request that arrives when every slot is busy gets a 503 at once and no proof
 is started. A proof that timed out keeps its slot until it ends.
+
+Each proof is verified by the prover before it is written or served. That
+check takes about as long as proving does (half of the total); `--skip-self-verify` (one-shot and
+server mode) turns it off, and a prover bug then shows up only at the verifier.
+On a 64-tree, depth-6 model with 16 features (a 15-core Apple silicon Mac) a
+proof takes about 8 s, or about 4 s with `--skip-self-verify`. The Pedersen
+commitments use a vendored copy of Remainder's `shared-types` with faster
+commitment code; see `third_party/remainder-shared-types/VENDORED.md`.
 
 Supports XGBoost (`--model-format xgboost`) and LightGBM
 (`--model-format lightgbm`) JSON model files.

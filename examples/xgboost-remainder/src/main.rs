@@ -85,6 +85,11 @@ struct Cli {
     /// When set, --output produces a bundle that can be verified by zkml-verifier.
     #[arg(long)]
     bundle: bool,
+
+    /// Do not verify each proof before writing or serving it. Saves about half
+    /// the proving time; a prover bug then shows up only at the verifier.
+    #[arg(long)]
+    skip_self_verify: bool,
 }
 
 /// Standard input format for the XGBoost circuit
@@ -179,6 +184,7 @@ async fn run(cli: Cli) -> Result<()> {
             request_timeout_secs: cli.request_timeout,
             enable_cors: cli.enable_cors,
             cors_origins: cli.cors_origins,
+            self_verify: !cli.skip_self_verify,
         };
         server::run_server_with_config(model, config).await?;
         return Ok(());
@@ -212,8 +218,12 @@ async fn run(cli: Cli) -> Result<()> {
     if cli.bundle {
         // Build self-contained ProofBundle JSON with generators and circuit description
         use sha2::Digest;
-        let bundle_data =
-            circuit::build_and_prove_bundle(&model, &input.features, predicted_class)?;
+        let bundle_data = circuit::build_and_prove_bundle_with_self_verify(
+            &model,
+            &input.features,
+            predicted_class,
+            !cli.skip_self_verify,
+        )?;
         print_proof_stats(start.elapsed(), bundle_data.proof_bytes.len());
         let model_bytes = std::fs::read(&cli.model)?;
 
@@ -240,8 +250,12 @@ async fn run(cli: Cli) -> Result<()> {
             bundle_data.gens_bytes.len()
         );
     } else {
-        let (proof_bytes, circuit_hash, public_inputs) =
-            circuit::build_and_prove(&model, &input.features, predicted_class)?;
+        let (proof_bytes, circuit_hash, public_inputs) = circuit::build_and_prove_with_self_verify(
+            &model,
+            &input.features,
+            predicted_class,
+            !cli.skip_self_verify,
+        )?;
         let prove_time = start.elapsed();
         print_proof_stats(prove_time, proof_bytes.len());
 
@@ -338,6 +352,99 @@ mod tests {
             proof_size,
             stdout
         );
+    }
+
+    /// Set in the child process of `test_skip_self_verify_flag`: "skip" or "verify",
+    /// then a tab and the output path.
+    const CHILD_SELF_VERIFY_ENV: &str = "XGBOOST_REMAINDER_TEST_SELF_VERIFY";
+
+    /// One-shot mode verifies the proof before writing it, and
+    /// `--skip-self-verify` writes it without that check. Like
+    /// `test_bundle_mode_proves_once`, it reads the CLI's output from a child run
+    /// of itself.
+    #[test]
+    fn test_skip_self_verify_flag() {
+        if let Some(spec) = std::env::var_os(CHILD_SELF_VERIFY_ENV) {
+            let spec = spec.into_string().unwrap();
+            let (mode, output) = spec.split_once('\t').unwrap();
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let mut args: Vec<OsString> = vec![
+                "xgboost-remainder".into(),
+                "--model".into(),
+                manifest_dir.join("sample_model.json").into(),
+                "--input".into(),
+                manifest_dir.join("sample_input.json").into(),
+                "--output".into(),
+                output.into(),
+            ];
+            if mode == "skip" {
+                args.push("--skip-self-verify".into());
+            }
+            let cli = Cli::parse_from(args);
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(run(cli))
+                .unwrap();
+            return;
+        }
+
+        for mode in ["verify", "skip"] {
+            let output = std::env::temp_dir().join(format!(
+                "xgboost-remainder-self-verify-test-{}-{}.json",
+                mode,
+                std::process::id()
+            ));
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::test_skip_self_verify_flag",
+                    "--nocapture",
+                ])
+                .env(
+                    CHILD_SELF_VERIFY_ENV,
+                    format!("{}\t{}", mode, output.display()),
+                )
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout).into_owned();
+            let written = std::fs::read_to_string(&output);
+            std::fs::remove_file(&output).ok();
+            assert!(
+                child.status.success(),
+                "{mode}: child failed:\n{}\n{}",
+                stdout,
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let proof: serde_json::Value = serde_json::from_str(&written.unwrap()).unwrap();
+            assert!(!proof["proof_hex"].as_str().unwrap().is_empty(), "{mode}");
+
+            let verified = stdout.contains("Verifying proof in Rust...")
+                && stdout.contains("Proof verified successfully in Rust!");
+            let skipped = stdout.contains("Skipping the self-verification of the proof");
+            if mode == "verify" {
+                assert!(verified && !skipped, "{mode}:\n{stdout}");
+            } else {
+                assert!(
+                    skipped && !stdout.contains("Verifying proof"),
+                    "{mode}:\n{stdout}"
+                );
+            }
+        }
+    }
+
+    /// The server verifies proofs unless it is told not to.
+    #[test]
+    fn test_server_config_verifies_by_default() {
+        assert!(server::ServerConfig::default().self_verify);
+        let cli = Cli::parse_from(["xgboost-remainder", "--model", "m.json"]);
+        assert!(!cli.skip_self_verify);
+        let cli = Cli::parse_from([
+            "xgboost-remainder",
+            "--model",
+            "m.json",
+            "--skip-self-verify",
+        ]);
+        assert!(cli.skip_self_verify);
     }
 
     /// Run the CLI on a model and an input written to a temporary directory.
